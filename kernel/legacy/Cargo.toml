@@ -1,0 +1,12 @@
+[package]
+name = "nano-kernel-legacy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nano-core = { path = "../core" }
+
+[[bin]]
+name = "nano-kernel-legacy"
+path = "src/main.rs"

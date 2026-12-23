@@ -1,0 +1,29 @@
+# Nano OS bare-metal build configuration.
+#
+# The two targets are deliberately kept separate: Nano OS Legacy is a 32-bit
+# i686 kernel, Nano OS Modern is a 64-bit x86-64 kernel.  Both link with the
+# rust-lld shipped by rustup (no external binutils required).
+
+[target.i686-unknown-none]
+rustflags = [
+    "-C", "linker=rust-lld",
+    "-C", "link-arg=-nostdlib",
+    "-C", "link-arg=-Tkernel/legacy/linker.ld",
+    "-C", "link-arg=-zmax-page-size=0x1000",
+    "-C", "relocation-model=static",
+    "-C", "code-model=small",
+    "-C", "target-cpu=i686",
+]
+
+[target.x86_64-unknown-none]
+rustflags = [
+    "-C", "linker=rust-lld",
+    "-C", "link-arg=-nostdlib",
+    "-C", "link-arg=-Tkernel/modern/linker.ld",
+    "-C", "link-arg=-zmax-page-size=0x1000",
+    # Limine refuses ELF files whose load segments share a page with different
+    # permissions.  A GNU_RELRO segment after .rodata triggers exactly that.
+    "-C", "link-arg=-z", "-C", "link-arg=norelro",
+    "-C", "relocation-model=static",
+    "-C", "code-model=kernel",
+]

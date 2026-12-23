@@ -1,0 +1,16 @@
+[package]
+name = "nano-user"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "nano-user"
+path = "src/main.rs"
+
+[[bin]]
+name = "nano-helper"
+path = "src/helper.rs"
+
+[[bin]]
+name = "nano-cat"
+path = "src/cat.rs"

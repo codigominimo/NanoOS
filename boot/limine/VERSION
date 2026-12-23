@@ -1,0 +1,4 @@
+Limine 12.11.3
+Source: https://github.com/limine-bootloader/limine/releases/tag/v12.11.3
+Files: limine-bios-cd.bin, limine-bios.sys, BOOTX64.EFI (from limine-binary.zip)
+License: BSD-2-Clause (see LICENSE)
