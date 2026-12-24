@@ -468,7 +468,7 @@ pub fn run_selftest(
         && translate(0x8000_0000) == Some(0x8000_0000);
 
     crate::println!(
-        "  [4/24] paging              : {} (PAE, 4 GiB identity, 2 MiB pages)",
+        "  [4/25] paging              : {} (PAE, 4 GiB identity, 2 MiB pages)",
         if passed { "PASS" } else { "FAIL" }
     );
     passed

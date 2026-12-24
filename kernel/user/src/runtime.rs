@@ -71,6 +71,9 @@ pub const SYS_FORK: u64 = 43;
 pub const SYS_EXEC: u64 = 44;
 pub const SYS_PIPE: u64 = 45;
 pub const SYS_POLL: u64 = 46;
+pub const SYS_EPOLL_CREATE1: u64 = 47;
+pub const SYS_EPOLL_CTL: u64 = 48;
+pub const SYS_EPOLL_WAIT: u64 = 49;
 
 pub const F_GETFD: u64 = 1;
 pub const F_SETFD: u64 = 2;
@@ -87,6 +90,49 @@ pub const POLLERR: i16 = 0x0008;
 pub const POLLHUP: i16 = 0x0010;
 pub const POLLNVAL: i16 = 0x0020;
 pub const POLL_MAX_FDS: usize = 16;
+
+pub const EPOLL_CLOEXEC: u64 = 1;
+pub const EPOLL_CTL_ADD: u64 = 1;
+pub const EPOLL_CTL_DEL: u64 = 2;
+pub const EPOLL_CTL_MOD: u64 = 3;
+pub const EPOLLIN: u32 = 0x001;
+pub const EPOLLOUT: u32 = 0x004;
+pub const EPOLLERR: u32 = 0x008;
+pub const EPOLLHUP: u32 = 0x010;
+pub const EPOLL_MAX_EVENTS: usize = 16;
+
+/// One packed 12-byte `epoll_event` record matching the `SYS_EPOLL_*` ABI:
+/// `events` at offset 0 and the opaque `data` cookie at offset 4.
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+pub struct EpollEvent {
+    events: u32,
+    data: u64,
+}
+
+impl EpollEvent {
+    pub const fn new(events: u32, data: u64) -> Self {
+        Self { events, data }
+    }
+
+    pub fn events(&self) -> u32 {
+        unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.events)) }
+    }
+
+    pub fn data(&self) -> u64 {
+        unsafe { core::ptr::read_unaligned(core::ptr::addr_of!(self.data)) }
+    }
+}
+
+/// 16-byte packed request block for `SYS_EPOLL_WAIT`: output record pointer
+/// at offset 0, maximum record count at offset 8 and signed timeout in
+/// milliseconds at offset 12.
+#[repr(C)]
+struct EpollWaitBlock {
+    events: u64,
+    maxevents: u32,
+    timeout_ms: i32,
+}
 
 /// One 8-byte `pollfd` record matching the `SYS_POLL` ABI.
 #[repr(C)]
@@ -303,6 +349,47 @@ pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> i64 {
         fds.as_mut_ptr() as u64,
         fds.len() as u64,
         timeout_ms as u64,
+    )
+}
+
+/// Create an epoll instance.  `flags` may be `0` or `EPOLL_CLOEXEC`; returns a
+/// new descriptor or `-1`.
+pub fn epoll_create1(flags: u64) -> i64 {
+    syscall3(SYS_EPOLL_CREATE1, flags, 0, 0)
+}
+
+/// Add (`EPOLL_CTL_ADD`), modify (`EPOLL_CTL_MOD`) or remove (`EPOLL_CTL_DEL`)
+/// the interest for `fd` in `epfd`.  `ADD`/`MOD` read the packed 12-byte
+/// `EpollEvent` at `event`; `DEL` ignores the pointer.  The kernel receives
+/// the operation in bits 8..15 and the target fd in bits 0..7 of argument `b`.
+pub fn epoll_ctl(epfd: u64, op: u64, fd: u64, event: Option<&EpollEvent>) -> i64 {
+    if op > 0xff || fd > 0xff {
+        return -1;
+    }
+    let event_pointer = event.map_or(0, |value| value as *const EpollEvent as u64);
+    syscall3(
+        SYS_EPOLL_CTL,
+        epfd,
+        (op << 8) | fd,
+        event_pointer,
+    )
+}
+
+/// Wait for ready interests in `epfd`.  Returns the number of packed
+/// `EpollEvent` records written to `events`, `0` on timeout, or `-1` on
+/// invalid arguments.  `timeout_ms < 0` waits indefinitely, `0` polls
+/// immediately and a positive value sleeps for at most that many milliseconds.
+pub fn epoll_wait(epfd: u64, events: &mut [EpollEvent], timeout_ms: i32) -> i64 {
+    let block = EpollWaitBlock {
+        events: events.as_mut_ptr() as u64,
+        maxevents: events.len() as u32,
+        timeout_ms,
+    };
+    syscall3(
+        SYS_EPOLL_WAIT,
+        epfd,
+        &block as *const EpollWaitBlock as u64,
+        0,
     )
 }
 

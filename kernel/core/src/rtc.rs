@@ -595,7 +595,7 @@ pub fn run_selftest() -> bool {
         valid && latched && monotonic && resync_ok && subsecond_ok && monotonic64_ok;
     match reading {
         Some(time) => crate::println!(
-            "  [14/24] wall clock          : {} ({:04}-{:02}-{:02} {:02}:{:02}:{:02} CMOS RTC, boot latch {}, resync {}, subsecond {} ms, 64-bit tick {})",
+            "  [14/25] wall clock          : {} ({:04}-{:02}-{:02} {:02}:{:02}:{:02} CMOS RTC, boot latch {}, resync {}, subsecond {} ms, 64-bit tick {})",
             if passed { "PASS" } else { "FAIL" },
             time.year,
             time.month,
@@ -608,7 +608,7 @@ pub fn run_selftest() -> bool {
             stats.millis,
             stats.monotonic_ticks
         ),
-        None => crate::println!("  [14/24] wall clock          : FAIL (no stable RTC reading)"),
+        None => crate::println!("  [14/25] wall clock          : FAIL (no stable RTC reading)"),
     }
     passed
 }

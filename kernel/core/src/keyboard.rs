@@ -763,7 +763,7 @@ pub fn run_selftest() -> bool {
         && event_queue_ok
         && ring_ok;
     crate::println!(
-        "  [9/24] keyboard input      : {} (scancode decode, modifiers, multi-key repeat, {} make/release events, ring {})",
+        "  [9/25] keyboard input      : {} (scancode decode, modifiers, multi-key repeat, {} make/release events, ring {})",
         if passed { "PASS" } else { "FAIL" },
         event_queue_ok as u8,
         if ring_ok { "ok" } else { "error" }

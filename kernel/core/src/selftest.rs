@@ -13,7 +13,8 @@
 //! inheritance across `spawn`, `fork`/`exec` with deep-copied address spaces,
 //! descriptor flags and close-on-exec, anonymous pipes with bounded rings,
 //! blocking/nonblocking I/O, EOF, broken-pipe failures and descriptor sharing,
-//! and descriptor readiness multiplexing with `SYS_POLL`.
+//! and descriptor readiness multiplexing with `SYS_POLL` and Linux-style
+//! `SYS_EPOLL_CREATE1`/`SYS_EPOLL_CTL`/`SYS_EPOLL_WAIT` readiness objects.
 
 use crate::interrupts;
 use crate::console;
@@ -26,7 +27,7 @@ pub fn run(frame_selftest: fn() -> bool, paging_selftest: fn() -> bool) -> bool 
 
     let timer = interrupts::wait_ticks(5);
     println!(
-        "  [1/24] {:<20}: {}",
+        "  [1/25] {:<20}: {}",
         interrupts::timer_name(),
         if timer {
             "PASS (5 ticks observed)"
@@ -37,7 +38,7 @@ pub fn run(frame_selftest: fn() -> bool, paging_selftest: fn() -> bool) -> bool 
 
     let breakpoint = interrupts::test_breakpoint();
     println!(
-        "  [2/24] IDT breakpoint      : {}",
+        "  [2/25] IDT breakpoint      : {}",
         if breakpoint {
             "PASS (int3 returned)"
         } else {
@@ -68,6 +69,7 @@ pub fn run(frame_selftest: fn() -> bool, paging_selftest: fn() -> bool) -> bool 
     let fork_exec = crate::user::run_fork_exec_selftest();
     let pipes = crate::user::run_pipe_selftest();
     let poll = crate::user::run_poll_selftest();
+    let epoll = crate::user::run_epoll_selftest();
 
     timer
         && breakpoint
@@ -93,4 +95,5 @@ pub fn run(frame_selftest: fn() -> bool, paging_selftest: fn() -> bool) -> bool 
         && fork_exec
         && pipes
         && poll
+        && epoll
 }

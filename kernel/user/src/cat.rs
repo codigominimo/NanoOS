@@ -456,7 +456,7 @@ fn check_startup(startup: &Startup) {
         "startup OS",
     );
     expect(
-        startup.env_get(b"VERSION") == Some(&b"0.21.0"[..]),
+        startup.env_get(b"VERSION") == Some(&b"0.22.0"[..]),
         "startup VERSION",
     );
     expect(
@@ -482,7 +482,7 @@ fn check_initrd() {
     expect(close(fd) == 0, "close /etc/motd");
     let length = count as usize;
     expect(
-        buffer[..length].starts_with(b"Nano OS 0.21.0 initrd"),
+        buffer[..length].starts_with(b"Nano OS 0.22.0 initrd"),
         "unexpected /etc/motd contents",
     );
 
@@ -2073,6 +2073,416 @@ fn check_poll() {
     write_str("  [cat] poll: pipes/files readiness, blocking fork wakeups, timeout, EOF/HUP, ERR and NVAL ok\r\n");
 }
 
+/// Phase 22 ring-3 probe: Linux-style epoll readiness objects over the same
+/// file/pipe model.  Exercises `SYS_EPOLL_CREATE1` flags and CLOEXEC,
+/// `SYS_EPOLL_CTL` ADD/MOD/DEL validation and cookies, registration order and
+/// `maxevents`, pipe readiness transitions, blocked waits woken by a forked
+/// writer, retained target descriptions after closing the original fd, EOF/HUP
+/// and broken-pipe ERR reporting, timeouts, files, cleanup and epoll nesting
+/// rejection.
+fn check_epoll() {
+    let mut fds = [0u32; 2];
+    let mut one = [0u8; 1];
+    let mut buffer = [0u8; 8];
+    let mut events = [EpollEvent::new(0, 0); EPOLL_MAX_EVENTS];
+
+    // ---- argument validation and first epoll object ----
+    expect(
+        epoll_create1(2) == -1,
+        "epoll invalid create1 flags rejected",
+    );
+    expect(
+        epoll_ctl(3, EPOLL_CTL_ADD, 3, Some(&EpollEvent::new(EPOLLIN, 0))) == -1,
+        "epoll ctl invalid epoll fd rejected",
+    );
+
+    let epfd = epoll_create1(EPOLL_CLOEXEC);
+    expect(epfd >= 3, "epoll create1 cloexec");
+    expect(
+        fcntl(epfd as u64, F_GETFD, 0) == FD_CLOEXEC as i64,
+        "epoll cloexec flag set",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 0,
+        "epoll empty immediate returns zero",
+    );
+    expect(
+        epoll_wait(9, &mut events, 0) == -1,
+        "epoll wait invalid epoll fd rejected",
+    );
+
+    expect(pipe_flags(0, &mut fds) == 0, "epoll pipe create");
+    let read_fd = fds[0] as u64;
+    let write_fd = fds[1] as u64;
+    let read_cookie = 0x1111_2222_3333_4444u64;
+    let write_cookie = 0x5555_6666_7777_8888u64;
+    let read_event = EpollEvent::new(EPOLLIN, read_cookie);
+    let write_event = EpollEvent::new(EPOLLOUT, write_cookie);
+
+    expect(
+        epoll_ctl(epfd as u64, EPOLL_CTL_ADD, 2, Some(&read_event)) == -1,
+        "epoll non-file target rejected",
+    );
+    expect(
+        epoll_ctl(epfd as u64, EPOLL_CTL_ADD, 9, Some(&read_event)) == -1,
+        "epoll unopened target rejected",
+    );
+    expect(
+        epoll_ctl(
+            epfd as u64,
+            EPOLL_CTL_ADD,
+            epfd as u64,
+            Some(&EpollEvent::new(EPOLLIN, 0x9)),
+        ) == -1,
+        "epoll nesting rejected",
+    );
+    expect(
+        epoll_ctl(
+            epfd as u64,
+            EPOLL_CTL_ADD,
+            read_fd,
+            Some(&EpollEvent::new(0x8000_0000, 0)),
+        ) == -1,
+        "epoll bad event mask rejected",
+    );
+    expect(
+        syscall3(
+            SYS_EPOLL_CTL,
+            epfd as u64,
+            (EPOLL_CTL_ADD << 8) | read_fd,
+            0,
+        ) == -1,
+        "epoll add null event pointer rejected",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events[..0], 0) == -1,
+        "epoll wait zero maxevents rejected",
+    );
+    let mut oversized = [EpollEvent::new(0, 0); EPOLL_MAX_EVENTS + 1];
+    expect(
+        epoll_wait(epfd as u64, &mut oversized, 0) == -1,
+        "epoll wait oversized maxevents rejected",
+    );
+    expect(
+        syscall3(SYS_EPOLL_WAIT, epfd as u64, 0, 0) == -1,
+        "epoll wait null request rejected",
+    );
+    let mut bad_request = [0u8; 16];
+    bad_request[8] = 1;
+    expect(
+        syscall3(
+            SYS_EPOLL_WAIT,
+            epfd as u64,
+            bad_request.as_mut_ptr() as u64,
+            0,
+        ) == -1,
+        "epoll wait null events buffer rejected",
+    );
+
+    expect(
+        epoll_ctl(epfd as u64, EPOLL_CTL_ADD, read_fd, Some(&read_event)) == 0,
+        "epoll add read interest",
+    );
+    expect(
+        epoll_ctl(epfd as u64, EPOLL_CTL_ADD, read_fd, Some(&read_event)) == -1,
+        "epoll duplicate add rejected",
+    );
+    expect(
+        epoll_ctl(epfd as u64, EPOLL_CTL_ADD, write_fd, Some(&write_event)) == 0,
+        "epoll add write interest",
+    );
+
+    // ---- immediate readiness, order, maxevents, full pipe transition ----
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 1
+            && events[0].events() == EPOLLOUT
+            && events[0].data() == write_cookie,
+        "epoll immediate write ready with cookie",
+    );
+    expect(write(write_fd, b"abc") == 3, "epoll pipe write abc");
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 2
+            && events[0].events() == EPOLLIN
+            && events[0].data() == read_cookie
+            && events[1].events() == EPOLLOUT
+            && events[1].data() == write_cookie,
+        "epoll read/write ready in registration order",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events[..1], 0) == 1
+            && events[0].events() == EPOLLIN
+            && events[0].data() == read_cookie,
+        "epoll wait truncates to maxevents",
+    );
+    expect(
+        read(read_fd, &mut buffer[..3]) == 3 && &buffer[..3] == b"abc",
+        "epoll drain abc",
+    );
+    let fill = [0x6Bu8; 1024];
+    expect(write(write_fd, &fill) == 1024, "epoll fill pipe");
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 1
+            && events[0].events() == EPOLLIN
+            && events[0].data() == read_cookie,
+        "epoll full pipe reports only read ready",
+    );
+    expect(
+        read(read_fd, &mut one) == 1 && one[0] == 0x6B,
+        "epoll read one byte",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 2
+            && events[0].events() == EPOLLIN
+            && events[1].events() == EPOLLOUT,
+        "epoll freed space makes write ready",
+    );
+
+    // ---- MOD and DEL validation and cookie updates ----
+    let mod_cookie = 0x9999_aaaa_bbbb_ccccu64;
+    let mod_read = EpollEvent::new(EPOLLIN, mod_cookie);
+    expect(
+        epoll_ctl(epfd as u64, EPOLL_CTL_MOD, read_fd, Some(&mod_read)) == 0,
+        "epoll mod read interest",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 2
+            && events[0].events() == EPOLLIN
+            && events[0].data() == mod_cookie
+            && events[1].events() == EPOLLOUT
+            && events[1].data() == write_cookie,
+        "epoll mod updates events and cookie",
+    );
+    expect(
+        epoll_ctl(epfd as u64, EPOLL_CTL_MOD, 9, Some(&mod_read)) == -1,
+        "epoll mod unopened target rejected",
+    );
+    expect(
+        epoll_ctl(epfd as u64, EPOLL_CTL_DEL, read_fd, None) == 0,
+        "epoll del read interest",
+    );
+    expect(
+        epoll_ctl(epfd as u64, EPOLL_CTL_DEL, read_fd, None) == -1,
+        "epoll duplicate del rejected",
+    );
+    expect(
+        epoll_ctl(epfd as u64, EPOLL_CTL_MOD, read_fd, Some(&mod_read)) == -1,
+        "epoll mod after del rejected",
+    );
+    expect(
+        epoll_ctl(epfd as u64, EPOLL_CTL_DEL, write_fd, None) == 0,
+        "epoll del write interest",
+    );
+    expect(
+        close(read_fd) == 0 && close(write_fd) == 0,
+        "epoll transition pipe close",
+    );
+
+    // ---- retained target, blocking wait woken by forked writer, EOF/HUP ----
+    expect(pipe_flags(0, &mut fds) == 0, "epoll wake pipe create");
+    let read_fd = fds[0] as u64;
+    let write_fd = fds[1] as u64;
+    let wake_cookie = 0x0bad_f00d_1234_5678u64;
+    let wake_event = EpollEvent::new(EPOLLIN, wake_cookie);
+    expect(
+        epoll_ctl(epfd as u64, EPOLL_CTL_ADD, read_fd, Some(&wake_event)) == 0,
+        "epoll retain read interest",
+    );
+    expect(close(read_fd) == 0, "epoll close original read fd");
+    let pid = fork();
+    if pid == 0 {
+        let _ = close(epfd as u64);
+        if syscall3(SYS_SLEEP, 6, 0, 0) != 0 {
+            exit(43);
+        }
+        let wrote = write(write_fd, b"wake");
+        let _ = close(write_fd);
+        if wrote == 4 {
+            exit(40);
+        }
+        exit(43);
+    }
+    expect(pid > 0, "epoll wake fork");
+    expect(close(write_fd) == 0, "epoll wake parent close writer");
+    expect(
+        epoll_wait(epfd as u64, &mut events, 1000) == 1
+            && events[0].events() & EPOLLIN != 0
+            && events[0].data() == wake_cookie,
+        "epoll blocks until child writes",
+    );
+    expect(wait_for_child(pid) == 40, "epoll wake child status");
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 1
+            && events[0].events() == (EPOLLIN | EPOLLHUP)
+            && events[0].data() == wake_cookie,
+        "epoll retained interest reports EPOLLIN and EPOLLHUP",
+    );
+    expect(
+        close(epfd as u64) == 0,
+        "epoll close releases retained interest",
+    );
+
+    // ---- second epoll object: timeout, broken pipe ERR, mixed files ----
+    let epfd = epoll_create1(0);
+    expect(epfd >= 3, "epoll create1 without flags");
+    expect(pipe_flags(0, &mut fds) == 0, "epoll timeout pipe create");
+    let read_fd = fds[0] as u64;
+    let write_fd = fds[1] as u64;
+    expect(
+        epoll_ctl(
+            epfd as u64,
+            EPOLL_CTL_ADD,
+            read_fd,
+            Some(&EpollEvent::new(EPOLLIN, 0x101)),
+        ) == 0,
+        "epoll timeout add",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events, 30) == 0,
+        "epoll timeout returns zero",
+    );
+    expect(
+        epoll_ctl(epfd as u64, EPOLL_CTL_DEL, read_fd, None) == 0,
+        "epoll timeout del",
+    );
+    expect(
+        close(read_fd) == 0 && close(write_fd) == 0,
+        "epoll timeout pipe close",
+    );
+
+    expect(pipe_flags(0, &mut fds) == 0, "epoll broken pipe create");
+    let read_fd = fds[0] as u64;
+    let write_fd = fds[1] as u64;
+    expect(
+        epoll_ctl(
+            epfd as u64,
+            EPOLL_CTL_ADD,
+            write_fd,
+            Some(&EpollEvent::new(EPOLLIN, 0x202)),
+        ) == 0,
+        "epoll broken add",
+    );
+    expect(close(read_fd) == 0, "epoll broken close reader");
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 1
+            && events[0].events() == EPOLLERR
+            && events[0].data() == 0x202,
+        "epoll broken pipe reports EPOLLERR",
+    );
+    expect(
+        epoll_ctl(epfd as u64, EPOLL_CTL_DEL, write_fd, None) == 0,
+        "epoll broken del",
+    );
+    expect(close(write_fd) == 0, "epoll broken close writer");
+
+    expect(pipe_flags(0, &mut fds) == 0, "epoll mixed pipe create");
+    let read_fd = fds[0] as u64;
+    let write_fd = fds[1] as u64;
+    let path = b"/epoll-file";
+    let file_fd = open(O_RDWR | O_CREAT | O_TRUNC, path);
+    expect(file_fd >= 3, "epoll mixed tmpfs open");
+    expect(write(file_fd as u64, b"file") == 4, "epoll mixed tmpfs write");
+    let initrd_fd = open(O_RDONLY, b"/etc/motd");
+    expect(initrd_fd >= 3, "epoll mixed initrd open");
+    expect(
+        epoll_ctl(
+            epfd as u64,
+            EPOLL_CTL_ADD,
+            read_fd,
+            Some(&EpollEvent::new(EPOLLIN, 0x301)),
+        ) == 0,
+        "epoll mixed add read",
+    );
+    expect(
+        epoll_ctl(
+            epfd as u64,
+            EPOLL_CTL_ADD,
+            write_fd,
+            Some(&EpollEvent::new(EPOLLOUT, 0x302)),
+        ) == 0,
+        "epoll mixed add write",
+    );
+    expect(
+        epoll_ctl(
+            epfd as u64,
+            EPOLL_CTL_ADD,
+            file_fd as u64,
+            Some(&EpollEvent::new(EPOLLIN | EPOLLOUT, 0x303)),
+        ) == 0,
+        "epoll mixed add tmpfs",
+    );
+    expect(
+        epoll_ctl(
+            epfd as u64,
+            EPOLL_CTL_ADD,
+            initrd_fd as u64,
+            Some(&EpollEvent::new(EPOLLIN | EPOLLOUT, 0x304)),
+        ) == 0,
+        "epoll mixed add initrd",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 3
+            && events[0].events() == EPOLLOUT
+            && events[0].data() == 0x302
+            && events[1].events() == (EPOLLIN | EPOLLOUT)
+            && events[1].data() == 0x303
+            && events[2].events() == EPOLLIN
+            && events[2].data() == 0x304,
+        "epoll mixed readiness in registration order",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events[..2], 0) == 2
+            && events[0].data() == 0x302
+            && events[1].data() == 0x303,
+        "epoll mixed respects maxevents",
+    );
+    expect(
+        epoll_ctl(
+            epfd as u64,
+            EPOLL_CTL_MOD,
+            initrd_fd as u64,
+            Some(&EpollEvent::new(EPOLLOUT, 0x305)),
+        ) == 0,
+        "epoll mixed mod initrd",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 2
+            && events[0].data() == 0x302
+            && events[1].data() == 0x303,
+        "epoll mod hides read-only interest",
+    );
+    expect(
+        epoll_ctl(epfd as u64, EPOLL_CTL_DEL, read_fd, None) == 0,
+        "epoll mixed del read",
+    );
+    expect(
+        epoll_ctl(epfd as u64, EPOLL_CTL_DEL, write_fd, None) == 0,
+        "epoll mixed del write",
+    );
+    expect(
+        epoll_ctl(epfd as u64, EPOLL_CTL_DEL, file_fd as u64, None) == 0,
+        "epoll mixed del tmpfs",
+    );
+    expect(
+        epoll_ctl(epfd as u64, EPOLL_CTL_DEL, initrd_fd as u64, None) == 0,
+        "epoll mixed del initrd",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 0,
+        "epoll empty after deletions",
+    );
+    expect(
+        close(read_fd) == 0
+            && close(write_fd) == 0
+            && close(file_fd as u64) == 0
+            && close(initrd_fd as u64) == 0,
+        "epoll mixed close",
+    );
+    expect(unlink(path) == 0, "epoll mixed unlink");
+    expect(close(epfd as u64) == 0, "epoll close second");
+
+    write_str("  [cat] epoll: create/ctl/wait, cookies and order, blocking fork wakeups, HUP/ERR, timeout and cleanup ok\r\n");
+}
+
 fn check_spawnv() {
     let block = b"/bin/nano-helper\0run\0one\0two\0\0";
     let child = spawnv(block, 0);
@@ -2138,6 +2548,11 @@ pub extern "C" fn user_main(start: *const usize) -> ! {
             check_poll();
             exit(12);
         }
+        if startup.argc() == 2 && startup.arg(1) == Some(&b"epoll"[..]) {
+            write_str("  [cat] startup: argc=2 argv=[/bin/nano-cat, epoll]\r\n");
+            check_epoll();
+            exit(13);
+        }
         expect(startup.argc() == 3, "process mode argc");
         expect(
             startup.arg(1) == Some(&b"procs"[..]),
@@ -2148,7 +2563,7 @@ pub extern "C" fn user_main(start: *const usize) -> ! {
             "process mode argv[2]",
         );
         write_str("  [cat] startup: argc=3 argv=[/bin/nano-cat, procs, alpha]\r\n");
-        write_str("  [cat] env: OS=Nano OS VERSION=0.21.0 PATH=/bin ARCH=");
+        write_str("  [cat] env: OS=Nano OS VERSION=0.22.0 PATH=/bin ARCH=");
         write_bytes(expected_arch());
         write_str("\r\n");
         check_allocator();

@@ -499,7 +499,7 @@ pub fn run_selftest(
         kernel_virtual != 0 && translate(kernel_virtual) == Some(kernel_physical & PAGE_MASK);
 
     let Some(frame) = allocator.allocate() else {
-        crate::println!("  [4/24] paging              : FAIL (no frame for the scratch page)");
+        crate::println!("  [4/25] paging              : FAIL (no frame for the scratch page)");
         return false;
     };
 
@@ -522,7 +522,7 @@ pub fn run_selftest(
     let passed = kernel_ok && mapped && data_ok && translation_ok && unmapped_ok && freed;
 
     crate::println!(
-        "  [4/24] paging              : {} (4-level, kernel {}, scratch page {})",
+        "  [4/25] paging              : {} (4-level, kernel {}, scratch page {})",
         if passed { "PASS" } else { "FAIL" },
         if kernel_ok { "mapped" } else { "unmapped" },
         if mapped && data_ok && translation_ok && unmapped_ok {

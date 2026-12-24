@@ -1370,11 +1370,11 @@ pub fn run_selftest() -> bool {
     TEST_DONE[1].store(false, Ordering::Relaxed);
 
     let Some(slot_a) = spawn("test-a", test_task_a) else {
-        crate::println!("  [6/24] context switch      : FAIL (no free task slot)");
+        crate::println!("  [6/25] context switch      : FAIL (no free task slot)");
         return false;
     };
     let Some(slot_b) = spawn("test-b", test_task_b) else {
-        crate::println!("  [6/24] context switch      : FAIL (no free task slot)");
+        crate::println!("  [6/25] context switch      : FAIL (no free task slot)");
         return false;
     };
 
@@ -1410,7 +1410,7 @@ pub fn run_selftest() -> bool {
         && reclaimed;
 
     crate::println!(
-        "  [6/24] context switch      : {} (A: {} runs/{} loops, B: {} runs/{} loops, {})",
+        "  [6/25] context switch      : {} (A: {} runs/{} loops, B: {} runs/{} loops, {})",
         if passed { "PASS" } else { "FAIL" },
         runs_a,
         count_a,
@@ -1445,7 +1445,7 @@ pub fn run_sleep_selftest() -> bool {
     SLEEP_OK.store(false, Ordering::Relaxed);
 
     let Some(slot) = spawn("sleeper", sleep_task) else {
-        crate::println!("  [7/24] sleep/wakeup        : FAIL (no free task slot)");
+        crate::println!("  [7/25] sleep/wakeup        : FAIL (no free task slot)");
         return false;
     };
 
@@ -1469,7 +1469,7 @@ pub fn run_sleep_selftest() -> bool {
     let passed = woke && elapsed >= SLEEP_TICKS && runs == 2 && joined && reclaimed;
 
     crate::println!(
-        "  [7/24] sleep/wakeup        : {} (slept {} ticks, {} schedules, {})",
+        "  [7/25] sleep/wakeup        : {} (slept {} ticks, {} schedules, {})",
         if passed { "PASS" } else { "FAIL" },
         elapsed,
         runs,
@@ -1555,7 +1555,7 @@ pub fn run_wait_selftest() -> bool {
     WAIT_DONE.store(false, Ordering::Relaxed);
 
     let Some(slot) = spawn("waiter", wait_task) else {
-        crate::println!("  [8/24] wait queue          : FAIL (no free task slot)");
+        crate::println!("  [8/25] wait queue          : FAIL (no free task slot)");
         return false;
     };
 
@@ -1768,7 +1768,7 @@ pub fn run_wait_selftest() -> bool {
         && reparent_ok;
 
     crate::println!(
-        "  [8/24] wait queue          : {} (blocked {} ticks, {} wakeup, {}, {}, {}, {}, {}, {}, {}, {})",
+        "  [8/25] wait queue          : {} (blocked {} ticks, {} wakeup, {}, {}, {}, {}, {}, {}, {}, {})",
         if passed { "PASS" } else { "FAIL" },
         elapsed,
         if woken { 1 } else { 0 },

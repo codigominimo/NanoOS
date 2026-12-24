@@ -371,7 +371,7 @@ pub fn run_selftest() -> bool {
 
     let passed = ok && stack_ok && balanced;
     crate::println!(
-        "  [5/24] heap allocator      : {} ({} + {} + {} + {} B, alignment verified, {})",
+        "  [5/25] heap allocator      : {} ({} + {} + {} + {} B, alignment verified, {})",
         if passed { "PASS" } else { "FAIL" },
         SIZES[0],
         SIZES[1],
