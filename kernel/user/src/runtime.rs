@@ -70,6 +70,7 @@ pub const SYS_FCNTL: u64 = 42;
 pub const SYS_FORK: u64 = 43;
 pub const SYS_EXEC: u64 = 44;
 pub const SYS_PIPE: u64 = 45;
+pub const SYS_POLL: u64 = 46;
 
 pub const F_GETFD: u64 = 1;
 pub const F_SETFD: u64 = 2;
@@ -79,6 +80,32 @@ pub const FD_CLOEXEC: u64 = 1;
 pub const O_NONBLOCK: u64 = 32;
 pub const PIPE_CLOEXEC: u64 = 1;
 pub const PIPE_NONBLOCK: u64 = 2;
+
+pub const POLLIN: i16 = 0x0001;
+pub const POLLOUT: i16 = 0x0004;
+pub const POLLERR: i16 = 0x0008;
+pub const POLLHUP: i16 = 0x0010;
+pub const POLLNVAL: i16 = 0x0020;
+pub const POLL_MAX_FDS: usize = 16;
+
+/// One 8-byte `pollfd` record matching the `SYS_POLL` ABI.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PollFd {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
+
+impl PollFd {
+    pub const fn new(fd: i32, events: i16) -> Self {
+        Self {
+            fd,
+            events,
+            revents: 0,
+        }
+    }
+}
 
 pub const KIND_FILE: u8 = 1;
 pub const KIND_DIR: u8 = 2;
@@ -263,6 +290,20 @@ pub fn fcntl(fd: u64, command: u64, argument: u64) -> i64 {
 /// resource exhaustion.
 pub fn pipe_flags(flags: u64, fds: &mut [u32; 2]) -> i64 {
     syscall3(SYS_PIPE, flags, fds.as_mut_ptr() as u64, 0)
+}
+
+/// Wait for readiness on up to `POLL_MAX_FDS` descriptors.  `timeout_ms < 0`
+/// waits indefinitely, `0` polls immediately, and a positive value sleeps for
+/// at most that many milliseconds; returns the number of entries with nonzero
+/// `revents`, `0` on timeout, or `-1` on invalid arguments.  The timeout is a
+/// signed 32-bit millisecond value on both architectures.
+pub fn poll(fds: &mut [PollFd], timeout_ms: i32) -> i64 {
+    syscall3(
+        SYS_POLL,
+        fds.as_mut_ptr() as u64,
+        fds.len() as u64,
+        timeout_ms as u64,
+    )
 }
 
 /// Mark (or unmark) descriptor `fd` as close-on-spawn for later spawns.

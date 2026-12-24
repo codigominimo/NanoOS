@@ -456,7 +456,7 @@ fn check_startup(startup: &Startup) {
         "startup OS",
     );
     expect(
-        startup.env_get(b"VERSION") == Some(&b"0.20.0"[..]),
+        startup.env_get(b"VERSION") == Some(&b"0.21.0"[..]),
         "startup VERSION",
     );
     expect(
@@ -482,7 +482,7 @@ fn check_initrd() {
     expect(close(fd) == 0, "close /etc/motd");
     let length = count as usize;
     expect(
-        buffer[..length].starts_with(b"Nano OS 0.20.0 initrd"),
+        buffer[..length].starts_with(b"Nano OS 0.21.0 initrd"),
         "unexpected /etc/motd contents",
     );
 
@@ -1853,6 +1853,226 @@ fn check_pipes() {
     write_str("  [cat] pipes: blocking/nonblocking ring, fork/spawn transfers, EOF/broken wakeups, cloexec and fcntl ok\r\n");
 }
 
+/// Phase 21 ring-3 probe: `SYS_POLL` descriptor readiness multiplexing.
+/// Exercises argument validation, immediate pipe read/write readiness and
+/// full-ring transitions, blocking waits woken by a forked writer, EOF/HUP on
+/// the read end, ERR on a broken write end, timeouts, `POLLNVAL`/negative fd
+/// handling, regular tmpfs/initrd files and a child poll woken by the parent.
+fn check_poll() {
+    let mut fds = [0u32; 2];
+    let mut one = [0u8; 1];
+    let mut buffer = [0u8; 8];
+
+    // ---- argument validation ----
+    expect(
+        syscall3(SYS_POLL, 0, 1, 0) == -1,
+        "poll null array rejected",
+    );
+    let mut overflow = [PollFd::new(3, POLLIN); POLL_MAX_FDS + 1];
+    expect(
+        syscall3(
+            SYS_POLL,
+            overflow.as_mut_ptr() as u64,
+            overflow.len() as u64,
+            0,
+        ) == -1,
+        "poll oversized count rejected",
+    );
+    expect(
+        syscall3(SYS_POLL, 0, 0, 0) == 0,
+        "poll empty immediate returns zero",
+    );
+
+    // ---- pipe readiness transitions ----
+    expect(pipe_flags(0, &mut fds) == 0, "poll pipe create");
+    let read_fd = fds[0] as u64;
+    let write_fd = fds[1] as u64;
+    let mut empty = [PollFd::new(read_fd as i32, POLLIN)];
+    expect(
+        poll(&mut empty, 0) == 0 && empty[0].revents == 0,
+        "poll empty pipe read not ready",
+    );
+    expect(write(write_fd, b"abc") == 3, "poll pipe write abc");
+    let mut both = [
+        PollFd::new(read_fd as i32, POLLIN),
+        PollFd::new(write_fd as i32, POLLOUT),
+    ];
+    expect(
+        poll(&mut both, 0) == 2
+            && both[0].revents == POLLIN
+            && both[1].revents == POLLOUT,
+        "poll pipe read/write ready",
+    );
+    expect(read(read_fd, &mut buffer[..3]) == 3 && &buffer[..3] == b"abc", "poll drain abc");
+    let fill = [0x5Au8; 1024];
+    expect(write(write_fd, &fill) == 1024, "poll fill pipe");
+    let mut full = [
+        PollFd::new(read_fd as i32, POLLIN),
+        PollFd::new(write_fd as i32, POLLOUT),
+    ];
+    expect(
+        poll(&mut full, 0) == 1 && full[0].revents == POLLIN && full[1].revents == 0,
+        "poll full pipe write not ready",
+    );
+    expect(
+        read(read_fd, &mut one) == 1 && one[0] == 0x5A,
+        "poll read one byte",
+    );
+    let mut space = [PollFd::new(write_fd as i32, POLLOUT)];
+    expect(
+        poll(&mut space, 0) == 1 && space[0].revents == POLLOUT,
+        "poll freed space makes write ready",
+    );
+    let mut wrong = [
+        PollFd::new(read_fd as i32, POLLOUT),
+        PollFd::new(write_fd as i32, POLLIN),
+    ];
+    expect(
+        poll(&mut wrong, 0) == 0 && wrong[0].revents == 0 && wrong[1].revents == 0,
+        "poll mismatched events ignored",
+    );
+    expect(
+        close(read_fd) == 0 && close(write_fd) == 0,
+        "poll readiness close",
+    );
+
+    // ---- blocking poll woken by forked writer, then EOF/HUP ----
+    expect(pipe_flags(0, &mut fds) == 0, "poll wake pipe create");
+    let read_fd = fds[0] as u64;
+    let write_fd = fds[1] as u64;
+    let pid = fork();
+    if pid == 0 {
+        let _ = close(read_fd);
+        if syscall3(SYS_SLEEP, 6, 0, 0) != 0 {
+            exit(39);
+        }
+        let wrote = write(write_fd, b"wake");
+        let _ = close(write_fd);
+        if wrote == 4 {
+            exit(36);
+        }
+        exit(39);
+    }
+    expect(pid > 0, "poll wake fork");
+    expect(close(write_fd) == 0, "poll wake parent close writer");
+    let mut wait_read = [PollFd::new(read_fd as i32, POLLIN)];
+    expect(
+        poll(&mut wait_read, 1000) == 1 && wait_read[0].revents & POLLIN != 0,
+        "poll blocks until child writes",
+    );
+    expect(
+        read(read_fd, &mut buffer[..4]) == 4 && &buffer[..4] == b"wake",
+        "poll wake data",
+    );
+    expect(wait_for_child(pid) == 36, "poll wake child status");
+    let mut eof = [PollFd::new(read_fd as i32, POLLIN)];
+    expect(
+        poll(&mut eof, 0) == 1 && eof[0].revents == (POLLIN | POLLHUP),
+        "poll EOF reports POLLIN and POLLHUP",
+    );
+    let mut hup_only = [PollFd::new(read_fd as i32, 0)];
+    expect(
+        poll(&mut hup_only, 0) == 1 && hup_only[0].revents == POLLHUP,
+        "poll HUP reported even without requested events",
+    );
+    expect(read(read_fd, &mut one) == 0, "poll EOF read");
+    expect(close(read_fd) == 0, "poll wake close reader");
+
+    // ---- timeout with no writer activity ----
+    expect(pipe_flags(0, &mut fds) == 0, "poll timeout pipe create");
+    let read_fd = fds[0] as u64;
+    let write_fd = fds[1] as u64;
+    let mut timeout = [PollFd::new(read_fd as i32, POLLIN)];
+    expect(
+        poll(&mut timeout, 30) == 0 && timeout[0].revents == 0,
+        "poll timeout returns zero",
+    );
+    expect(
+        close(read_fd) == 0 && close(write_fd) == 0,
+        "poll timeout close",
+    );
+
+    // ---- broken pipe reports ERR ----
+    expect(pipe_flags(0, &mut fds) == 0, "poll broken pipe create");
+    let read_fd = fds[0] as u64;
+    let write_fd = fds[1] as u64;
+    expect(close(read_fd) == 0, "poll broken close reader");
+    let mut broken = [PollFd::new(write_fd as i32, POLLOUT)];
+    expect(
+        poll(&mut broken, 0) == 1 && broken[0].revents == POLLERR,
+        "poll broken pipe reports POLLERR",
+    );
+    expect(close(write_fd) == 0, "poll broken close writer");
+
+    // ---- mixed array: pipes, regular files, negative and invalid fds ----
+    expect(pipe_flags(0, &mut fds) == 0, "poll mixed pipe create");
+    let read_fd = fds[0] as u64;
+    let write_fd = fds[1] as u64;
+    let path = b"/poll-file";
+    let file_fd = open(O_RDWR | O_CREAT | O_TRUNC, path);
+    expect(file_fd >= 3, "poll mixed tmpfs open");
+    expect(write(file_fd as u64, b"file") == 4, "poll mixed tmpfs write");
+    let initrd_fd = open(O_RDONLY, b"/etc/motd");
+    expect(initrd_fd >= 3, "poll mixed initrd open");
+    let mut mixed = [
+        PollFd::new(read_fd as i32, POLLIN),
+        PollFd::new(write_fd as i32, POLLOUT),
+        PollFd::new(-1, POLLIN),
+        PollFd::new(99, POLLIN),
+        PollFd::new(file_fd as i32, POLLIN | POLLOUT),
+        PollFd::new(initrd_fd as i32, POLLIN | POLLOUT),
+        PollFd::new(0, POLLIN),
+    ];
+    expect(
+        poll(&mut mixed, 0) == 5
+            && mixed[0].revents == 0
+            && mixed[1].revents == POLLOUT
+            && mixed[2].revents == 0
+            && mixed[3].revents == POLLNVAL
+            && mixed[4].revents == (POLLIN | POLLOUT)
+            && mixed[5].revents == POLLIN
+            && mixed[6].revents == POLLNVAL,
+        "poll mixed array readiness",
+    );
+    expect(
+        close(read_fd) == 0
+            && close(write_fd) == 0
+            && close(file_fd as u64) == 0
+            && close(initrd_fd as u64) == 0,
+        "poll mixed close",
+    );
+    expect(unlink(path) == 0, "poll mixed unlink");
+
+    // ---- child blocks in poll, parent writes to wake it ----
+    expect(pipe_flags(0, &mut fds) == 0, "poll child pipe create");
+    let read_fd = fds[0] as u64;
+    let write_fd = fds[1] as u64;
+    let pid = fork();
+    if pid == 0 {
+        let _ = close(write_fd);
+        let mut child_fd = [PollFd::new(read_fd as i32, POLLIN)];
+        let ready = poll(&mut child_fd, -1);
+        let mut got = [0u8; 2];
+        let ok = ready == 1
+            && child_fd[0].revents & POLLIN != 0
+            && read(read_fd, &mut got) == 2
+            && &got == b"go";
+        let _ = close(read_fd);
+        if ok {
+            exit(37);
+        }
+        exit(38);
+    }
+    expect(pid > 0, "poll child fork");
+    expect(close(read_fd) == 0, "poll child parent close reader");
+    expect(syscall3(SYS_SLEEP, 5, 0, 0) == 0, "poll child parent sleep");
+    expect(write(write_fd, b"go") == 2, "poll child parent write");
+    expect(close(write_fd) == 0, "poll child parent close writer");
+    expect(wait_for_child(pid) == 37, "poll child status");
+
+    write_str("  [cat] poll: pipes/files readiness, blocking fork wakeups, timeout, EOF/HUP, ERR and NVAL ok\r\n");
+}
+
 fn check_spawnv() {
     let block = b"/bin/nano-helper\0run\0one\0two\0\0";
     let child = spawnv(block, 0);
@@ -1913,6 +2133,11 @@ pub extern "C" fn user_main(start: *const usize) -> ! {
             check_pipes();
             exit(11);
         }
+        if startup.argc() == 2 && startup.arg(1) == Some(&b"poll"[..]) {
+            write_str("  [cat] startup: argc=2 argv=[/bin/nano-cat, poll]\r\n");
+            check_poll();
+            exit(12);
+        }
         expect(startup.argc() == 3, "process mode argc");
         expect(
             startup.arg(1) == Some(&b"procs"[..]),
@@ -1923,7 +2148,7 @@ pub extern "C" fn user_main(start: *const usize) -> ! {
             "process mode argv[2]",
         );
         write_str("  [cat] startup: argc=3 argv=[/bin/nano-cat, procs, alpha]\r\n");
-        write_str("  [cat] env: OS=Nano OS VERSION=0.20.0 PATH=/bin ARCH=");
+        write_str("  [cat] env: OS=Nano OS VERSION=0.21.0 PATH=/bin ARCH=");
         write_bytes(expected_arch());
         write_str("\r\n");
         check_allocator();

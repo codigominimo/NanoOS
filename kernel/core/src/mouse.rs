@@ -445,7 +445,7 @@ pub fn run_selftest() -> bool {
 
     let passed = ok1 && ok2 && ok3 && ok4 && queue_ok;
     crate::println!(
-        "  [13/23] mouse input        : {} (3-byte decode, buttons, overflow, queue {})",
+        "  [13/24] mouse input        : {} (3-byte decode, buttons, overflow, queue {})",
         if passed { "PASS" } else { "FAIL" },
         if queue_ok { "ok" } else { "error" }
     );

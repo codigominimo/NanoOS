@@ -4,12 +4,12 @@ Nano OS is a bare-metal operating system written in Rust. It does not use
 Linux, libc, an interpreter, or a hosted runtime: each kernel is a `no_std`
 ELF image booted directly by firmware through a small bootloader.
 
-**Current milestone: Phase 20 complete - anonymous pipes with bounded
-1,024-byte rings, blocking/nonblocking read/write semantics, EOF and
-broken-pipe wake-ups, `PIPE_CLOEXEC`/`PIPE_NONBLOCK`, `fcntl` `F_SETFL`, plus a
-23-check self-test verified on Legacy BIOS, Modern BIOS and Modern UEFI.**
+**Current milestone: Phase 21 complete - descriptor readiness multiplexing
+through `SYS_POLL` with pipe/file readiness, blocking wait wakeups, millisecond
+timeouts, `POLLHUP`/`POLLERR`/`POLLNVAL` reporting, plus a 24-check self-test
+verified on Legacy BIOS, Modern BIOS and Modern UEFI.**
 
-Phase 20 keeps the two independently built kernels and two bootable ISO images:
+Phase 21 keeps the two independently built kernels and two bootable ISO images:
 
 | Image | Architecture | Firmware | Boot protocol |
 | --- | --- | --- | --- |
@@ -17,55 +17,50 @@ Phase 20 keeps the two independently built kernels and two bootable ISO images:
 | `NanoOS-Modern.iso` | x86-64 (64-bit) | BIOS **and** UEFI x64 | Limine protocol (base revision 6) |
 
 Both kernels are monolithic and share the `nano-core` support crate. Nano OS
-0.20.0 keeps everything from Phase 19 (the `fork`/`exec` process model with
-deep-copied address spaces and close-on-exec cleanup, shared open-file
-descriptions, `dup`/`dup2`/`fcntl`, close-on-spawn, descriptor inheritance
-across `spawn`, persistent snapshots, tmpfs, the process runtime and the 22
-earlier checks) and adds:
+0.21.0 keeps everything from Phase 20 (anonymous pipes with bounded 1,024-byte
+rings, blocking/nonblocking byte I/O, EOF/broken-pipe wakeups and `fcntl`
+`F_SETFL`, plus the `fork`/`exec` process model, shared open-file descriptions,
+`dup`/`dup2`/`fcntl`, persistent snapshots, tmpfs, the process runtime and the
+23 earlier checks) and adds:
 
-- **Anonymous pipes (syscall 45).** `SYS_PIPE(flags, out_pointer)` validates
-  `flags` (`PIPE_CLOEXEC = 1`, `PIPE_NONBLOCK = 2`) and an 8-byte writable user
-  buffer, reserves two free task descriptors, allocates separate read
-  (`O_RDONLY`) and write (`O_WRONLY`) open-file descriptions of the new
-  `KIND_PIPE`, initializes a `Pipe` slot with a 1,024-byte ring, writes the two
-  `u32` fds (read then write) and returns `0`; invalid flags/buffers, exhausted
-  descriptors, exhausted eight-pipe table or a description-allocation failure
-  return `-1` with proper rollback.
-- **Blocking and nonblocking ring semantics.** Blocking readers sleep on the
-  pipe read wait queue while the ring is empty and writers exist; buffered
-  bytes drain in FIFO order with ring wrap; once the last writer description
-  closes, readers receive `0` EOF after draining buffered data. Blocking
-  writers sleep only when the ring is completely full; writes larger than the
-  free space transfer and return the partial count immediately; a write with no
-  remaining reader descriptions fails with `-1` (broken pipe). Closing the last
-  reader wakes blocked writers so they fail, and closing the last writer wakes
-  blocked readers for EOF. `O_NONBLOCK` empty reads and full writes return `-1`
-  instead of sleeping. At most eight pipes exist, each with separate read/write
-  wait queues and live reader/writer description counts on a shared `Pipe` slot.
-- **`fcntl` extensions.** `F_GETFL` reports the access mode plus `O_APPEND`
-  (`16`) and `O_NONBLOCK` (`32`); `F_SETFL = 4` accepts only `O_NONBLOCK` on
-  pipe descriptions (changing it without touching access mode/`O_APPEND`) and
-  rejects invalid flags or non-pipe descriptions. `F_GETFD`/`F_SETFD`
-  (`FD_CLOEXEC`) remain unchanged.
-- **Descriptor inheritance and cleanup.** Pipe descriptions follow the shared
-  description model across `dup`/`dup2`, `fork`, `spawn` and `exec`;
-  `PIPE_CLOEXEC` marks both new ends close-on-spawn/close-on-exec, and closing
-  or task-exit releasing the last descriptor for a pipe end produces the
-  corresponding EOF/broken-pipe wake-up. Pipes are released with all other
-  descriptors by `release_task_open_files`.
-- **Check 23, ring-3 probe and helper modes.** `/bin/nano-cat pipes` (exit 11)
-  exercises invalid flags/null buffers, blocking read across `fork`, blocking
-  full-ring write with partial/wrapped reads, `PIPE_NONBLOCK`, `F_GETFL`/
-  `F_SETFL` toggling and rejection, bounded partial writes, four-pipe fd
-  isolation, `PIPE_CLOEXEC` spawn exclusion, spawned `inherit pipewrite` writer
-  and wake-up on last reader closing. `helper.rs` adds `pipeclosed` and
-  `pipewrite` modes. `run_pipe_selftest()` is check 23; `shell.rs` prints
-  `PHASE20 SELFTEST PASS/FAIL`, with checks numbered `/23`.
-- **Version and strings.** Version `0.20.0`; `/etc/version` contains `0.20.0`;
-  `/etc/motd` reports `Nano OS 0.20.0 initrd (ramfs): 5 files, 3 executables`;
-  the fixed environment includes `VERSION=0.20.0`; the boot banner reports
-  `Phase 20 - anonymous pipes with blocking/nonblocking byte rings, EOF and
-  broken-pipe wakeups`.
+- **Readiness multiplexing (syscall 46).** `SYS_POLL(fds, count, timeout_ms)`
+  validates `count <= 16` (`MAX_POLL_FDS = 16`) and a writable array of 8-byte
+  `PollFd` records (`fd: i32` at offset 0, `events: i16` at offset 4,
+  `revents: i16` at offset 6). The signed 32-bit timeout is `0` for an immediate
+  probe, positive for a bounded wait in milliseconds, and negative to wait
+  indefinitely. It returns the number of entries with nonzero `revents`, `0` on
+  timeout and `-1` for invalid pointer/count arguments (`INVALID_CALLS`
+  incremented).
+- **Readiness rules.** `POLLIN = 1`, `POLLOUT = 4`, `POLLERR = 8`,
+  `POLLHUP = 16` and `POLLNVAL = 32` follow Linux values. Negative fds are
+  ignored (`revents = 0`); console descriptors 1 and 2 report `POLLOUT` when
+  requested; live initrd/tmpfs descriptors report `POLLIN` when readable and
+  `POLLOUT` when writable; invalid descriptors (including fd 0 and stale
+  descriptors) report `POLLNVAL` regardless of `events`. Pipe read ends report
+  `POLLIN` when data is buffered or all writers closed, and `POLLHUP` once the
+  last writer description closes; pipe write ends report `POLLOUT` only while
+  readers remain and ring space exists, and `POLLERR` once the last reader
+  closes. `POLLERR`/`POLLHUP`/`POLLNVAL` are reported even when not requested.
+- **Blocking waits and wakeups.** `poll_wait_impl()` probes under disabled
+  interrupts, writes all `revents` fields, and if nothing is ready sleeps on the
+  global FIFO timed `POLL_WAIT` queue with a deadline rounded up to 10 ms timer
+  ticks. Pipe data arrival, space freeing and pipe end releases call
+  `POLL_WAIT.wake_all()`, so a blocked caller re-scans its array and returns
+  early when ready or `0` when the timeout expires. A shared wait queue avoids
+  per-fd registrations at the cost of waking all pollers on any pipe event.
+- **Check 24, ring-3 probe and diagnostics.** `/bin/nano-cat poll` (exit 12)
+  exercises argument rejection, pipe read/write readiness and full-ring
+  transitions, blocking waits woken by forked writers, positive timeouts,
+  negative indefinite timeouts, EOF/HUP, broken-pipe ERR, mixed pipes/regular
+  files/console/invalid/negative fds, and a child poll woken by its parent.
+  `run_poll_selftest()` is check 24; `Stats` and the `User poll` line count
+  poll calls, blocked calls, timeouts, ready entries and `NVAL` results.
+  `shell.rs` prints `PHASE21 SELFTEST PASS/FAIL`, with checks numbered `/24`.
+- **Version and strings.** Version `0.21.0`; `/etc/version` contains `0.21.0`;
+  `/etc/motd` reports `Nano OS 0.21.0 initrd (ramfs): 5 files, 3 executables`;
+  the fixed environment includes `VERSION=0.21.0`; the boot banner reports
+  `Phase 21 - poll readiness multiplexing for files and pipes with blocking
+  wakeups, timeouts, EOF/HUP and broken-pipe errors`.
 
 The Phase 19 foundation remains in place: `fork`/`exec` with deep-copied
 address spaces, preserved PID/parent across `exec`, `FD_CLOEXEC` cleanup and
@@ -84,41 +79,86 @@ tmpfs files are data-only. The live tmpfs overlay itself remains volatile in
 RAM between boots unless explicitly saved to the persistent store and loaded
 again.
 
-## What Phase 20 demonstrates
+## What Phase 21 demonstrates
 
-On both editions the kernel reports OS name/version (`Nano OS 0.20.0`),
+On both editions the kernel reports OS name/version (`Nano OS 0.21.0`),
 architecture, boot protocol, firmware type, CPUID details, memory map,
 GDT/TSS, IDT, PIC/PIT or APIC/IOAPIC timer, paging details, frame and heap
 allocators, scheduler/task diagnostics, keyboard/serial/mouse/display/GUI state,
 RTC/clock diagnostics, the persistent snapshot store summary, the shared
-descriptor/fork-exec counters and the pipe counters. The fresh `selftest`
-command runs **23 checks**; check 23 covers anonymous pipes with bounded rings,
-blocking/nonblocking reads and writes, EOF and broken-pipe wake-ups,
-`O_NONBLOCK` creation and `F_SETFL`, ring partial/wrap behavior, descriptor
-isolation, `PIPE_CLOEXEC` spawn exclusion and inherited pipe writers across
-spawn. Selected fresh output lines from the verified build with a 2 MiB ATA
-disk (identical on Legacy BIOS, Modern BIOS and Modern UEFI):
+descriptor/fork-exec counters, the pipe counters and the poll counters. The
+fresh `selftest` command runs **24 checks**; check 23 covers anonymous pipes
+with bounded rings, blocking/nonblocking reads and writes, EOF and broken-pipe
+wake-ups, `O_NONBLOCK` creation and `F_SETFL`, ring partial/wrap behavior,
+descriptor isolation, `PIPE_CLOEXEC` spawn exclusion and inherited pipe writers
+across spawn, and check 24 covers `SYS_POLL` readiness multiplexing over pipes,
+initrd/tmpfs files, console and invalid descriptors with immediate probes,
+blocking waits woken by forked writers/readers, finite and indefinite timeouts,
+EOF/HUP, broken-pipe ERR and NVAL reporting. Selected fresh output lines from
+the verified build with a 2 MiB ATA disk (identical on Legacy BIOS, Modern BIOS
+and Modern UEFI):
 
 ```text
-[cat] /etc/motd: Nano OS 0.20.0 initrd (ramfs): 5 files, 3 executables
-[17/23] initrd ramfs        : PASS (5 files, 3 executables, lookup ok, named spawn exit 5, file open/read/close 33/24/33, heap 9 pages, reaped)
-[18/23] writable tmpfs     : PASS (create 18, mkdir 12, rmdir 12, rename 4, truncate 1, writes 26/90 B, seek 27, unlink 17, stat 19, chmod 11, chown 0, utimens 3, mount 0, mount_get 5, snapshot 1/2/1, heap released 9 pages, overlay empty, exit cleanup freed, reaped)
-[19/23] process runtime    : PASS (argv/env stack, spawnv 1, last argc 4, allocator brk 15, 5 pages mapped/5 released, 6 rejected, reaped)
-[20/23] persistent store     : PASS (CRC32 0xcbf43926, ATA 4096 sectors, slots 8, snapshots 63/106 B, verify ok, restore a/b ok, corrupt payload rejected, backup recovered, ring-3 probe exit 7, save 6 load 4 verify 5 delete 4 status 2, format denied, store 4 save/4 load, tmpfs empty)
+[cat] /etc/motd: Nano OS 0.21.0 initrd (ramfs): 5 files, 3 executables
+[17/24] initrd ramfs        : PASS (5 files, 3 executables, lookup ok, named spawn exit 5, file open/read/close 33/24/33, heap 9 pages, reaped)
+[18/24] writable tmpfs     : PASS (create 18, mkdir 12, rmdir 12, rename 4, truncate 1, writes 26/90 B, seek 27, unlink 17, stat 19, chmod 11, chown 0, utimens 3, mount 0, mount_get 5, snapshot 1/2/1, heap released 9 pages, overlay empty, exit cleanup freed, reaped)
+[19/24] process runtime    : PASS (argv/env stack, spawnv 1, last argc 4, allocator brk 15, 5 pages mapped/5 released, 6 rejected, reaped)
+[20/24] persistent store     : PASS (CRC32 0xcbf43926, ATA 4096 sectors, slots 8, snapshots 63/106 B, verify ok, restore a/b ok, corrupt payload rejected, backup recovered, ring-3 probe exit 7, save 6 load 4 verify 5 delete 4 status 2, format denied, store 4 save/4 load, tmpfs empty)
 [cat] fds: shared descriptions, dup/dup2/fcntl, spawn inheritance, cloexec, 8-fd limit ok
-[21/23] shared descriptors  : PASS (ring-3 probe exit 9, fds 3..10, 5 dup, 2 dup2, 16 fcntl, 3 inherited, 1 close-on-spawn skipped, descriptors 0/0 active, peak 8 of 64, tmpfs empty, reaped)
+[21/24] shared descriptors  : PASS (ring-3 probe exit 9, fds 3..10, 5 dup, 2 dup2, 16 fcntl, 3 inherited, 1 close-on-spawn skipped, descriptors 0/0 active, peak 8 of 64, tmpfs empty, reaped)
 [cat] startup: argc=2 argv=[/bin/nano-cat, forkexec]
 [helper] exec probe: pid, arg, startup vectors, cloexec close and shared kept offset ok
 [cat] forkexec: deep-copied address spaces, shared descriptors, failed-exec rollback, exec replacement and cloexec ok
-[22/23] fork and exec        : PASS (ring-3 probe exit 10, 3 fork, 1 exec, 2 failed exec rolled back, 3 fds inherited by fork, 1 cloexec closed on exec, descriptors 0/0 active, tmpfs empty, reaped)
+[22/24] fork and exec        : PASS (ring-3 probe exit 10, 3 fork, 1 exec, 2 failed exec rolled back, 3 fds inherited by fork, 1 cloexec closed on exec, descriptors 0/0 active, tmpfs empty, reaped)
 [cat] startup: argc=2 argv=[/bin/nano-cat, pipes]
 [cat] pipes: blocking/nonblocking ring, fork/spawn transfers, EOF/broken wakeups, cloexec and fcntl ok
-[23/23] anonymous pipes    : PASS (ring-3 probe exit 11, 11 pipe, 16 read/17 write calls, 3775 B read/5823 B written, 2 blocked reads, 2 blocked writes, 3 EOF reads, 2 broken writes, 2 would-block, pipes 0/8 active, descriptors 0/0 active, peak 8 of 64, tmpfs empty, reaped)
-PHASE20 SELFTEST PASS
+[23/24] anonymous pipes    : PASS (ring-3 probe exit 11, 11 pipe, 16 read/17 write calls, 3775 B read/5823 B written, 2 blocked reads, 2 blocked writes, 3 EOF reads, 2 broken writes, 2 would-block, pipes 0/8 active, descriptors 0/0 active, peak 8 of 64, tmpfs empty, reaped)
+[cat] startup: argc=2 argv=[/bin/nano-cat, poll]
+[cat] poll: pipes/files readiness, blocking fork wakeups, timeout, EOF/HUP, ERR and NVAL ok
+[24/24] poll readiness      : PASS (ring-3 probe exit 12, 15 poll, 3 blocked, 1 timeout, 14 ready fds, 2 nval, pipes 0/8 active, descriptors 0/0 active, peak 8 of 64, tmpfs empty, reaped)
+PHASE21 SELFTEST PASS
 ```
 
-Check 23 details (`run_pipe_selftest()` spawns `/bin/nano-cat pipes`, which
-exits with status 11):
+Check 24 details (`run_poll_selftest()` spawns `/bin/nano-cat poll`, which
+exits with status 12):
+
+- **Argument validation and empty poll.** `SYS_POLL` rejects a null array with
+  a nonzero count and an oversized count of 17 (`MAX_POLL_FDS = 16`) with `-1`;
+  a zero count with a null array returns `0` immediately.
+- **Pipe readiness transitions.** A fresh empty pipe read end reports no
+  `POLLIN`; writing `abc` makes the read end report `POLLIN` and the write end
+  report `POLLOUT` (2 ready entries); after draining, filling all 1,024 bytes
+  makes only the read end ready (`POLLIN`, write not `POLLOUT`); reading one
+  byte makes the write end `POLLOUT`; mismatched event masks (read end asking
+  `POLLOUT`, write end asking `POLLIN`) report zero revents; both ends close.
+- **Blocking wait, fork wake-up and EOF/HUP.** A forked child closes its read
+  end, sleeps 6 ticks, writes `wake` to the inherited writer, closes it and
+  exits 36. The parent closes its own writer and calls `poll(read, 1000)`,
+  which blocks until the child writes and returns 1 with `POLLIN`; the parent
+  reads `wake` and reaps status 36. With all writers closed, the read end
+  reports `POLLIN | POLLHUP`, reports `POLLHUP` alone when `events = 0`, and a
+  following read returns `0`.
+- **Timeout.** With the read end empty and the writer still open, `poll(read,
+  30)` blocks and returns `0` with `revents = 0` after the deadline.
+- **Broken pipe.** After the last read end closes, the write end asks
+  `POLLOUT` and reports `POLLERR` (1 ready entry).
+- **Mixed array.** A single 7-entry poll over an empty pipe reader, a pipe
+  writer, `fd = -1`, invalid fd 99, writable tmpfs `/poll-file` opened `O_RDWR`,
+  read-only initrd `/etc/motd`, and fd 0 returns 5 ready entries: the writer
+  gets `POLLOUT`, fd 99 and fd 0 get `POLLNVAL`, `-1` is ignored with zero
+  revents, tmpfs gets `POLLIN | POLLOUT` and initrd gets `POLLIN`; descriptors
+  close and `/poll-file` is unlinked.
+- **Child blocked in indefinite poll.** A forked child closes its writer and
+  calls `poll(read, -1)`; the parent closes its own reader, sleeps 5 ticks,
+  writes `go` and closes its writer. The child wakes with `POLLIN`, reads `go`,
+  closes and exits 37; the parent reaps it.
+- **Exact counters and cleanup.** The probe records 15 poll calls, at least 3
+  blocked calls, 1 timeout, 14 ready descriptors and 2 `NVAL` results, leaves
+  0 of 8 pipes active, 0 active fds and 0 active descriptions, reaches a peak
+  of at least 8 of 64 descriptions, keeps tmpfs empty and valid and is reaped.
+
+Check 23 details (retained; `run_pipe_selftest()` spawns
+`/bin/nano-cat pipes`, which exits with status 11):
 
 - **Invalid creation and access modes.** `SYS_PIPE` rejects invalid flag bits
   (`8`) and a null output pointer; a valid `PIPE_CLOEXEC`/`PIPE_NONBLOCK`-free
@@ -234,32 +274,36 @@ Check 21 details (retained; `run_descriptor_selftest()` spawns
   8 active shared descriptions out of 64 and 0 open fds / 0 active
   descriptions after task exit; the overlay is empty and valid.
 
-The `user` command prints the cumulative Phase 20 counters. Fresh Legacy output
+The `user` command prints the cumulative Phase 21 counters. Fresh Legacy output
 (Modern BIOS and Modern UEFI match on the deterministic `User tmpfs`/`User
-meta`/`User mounts`/`User snap`/`User store`/`User fds`/`User fork`/`User pipes`
-lines and differ only in PID, clock values and ABI totals as noted below):
+meta`/`User mounts`/`User snap`/`User store`/`User fds`/`User fork`/`User pipes`/
+`User poll` lines and differ only in PID, clock values and ABI totals as noted
+below):
 
 ```text
-User ABI    : int 0x80, 132 write calls (3344 bytes), 26 exit calls, 6 getpid, 14 yield, 6 sleep, 4 uptime
-User launch : 3 spawn, 1 named spawn, 6 spawnv (last argc 4), 16 wait (last child pid 5124, status 34), 29 wait_status (last 34), 12 arg, 1 clock (last 851365075 s), 1 clock_ms (last 851365075450 ms)
-User tmpfs  : 0 live nodes (0 dirs, 0 files, 0 unlinked-open, 0 B stored, 0 B capacity, 64 KiB cap), 49 create, 26 mkdir, 26 rmdir, 8 rename, 3 truncate, 68 file writes (254 bytes), 70 seek, 46 unlink
+User ABI    : int 0x80, 134 write calls (3491 bytes), 29 exit calls, 6 getpid, 14 yield, 8 sleep, 4 uptime
+User launch : 3 spawn, 1 named spawn, 6 spawnv (last argc 4), 18 wait (last child pid 5636, status 37), 31 wait_status (last 37), 12 arg, 1 clock (last 851420405 s), 1 clock_ms (last 851420405290 ms)
+User tmpfs  : 0 live nodes (0 dirs, 0 files, 0 unlinked-open, 0 B stored, 0 B capacity, 64 KiB cap), 50 create, 26 mkdir, 26 rmdir, 8 rename, 3 truncate, 69 file writes (258 bytes), 70 seek, 47 unlink
 User meta   : 42 stat, 22 chmod, 0 chown, 6 utimens; paths <= 256 B, components <= 64 B, owner/mode from mount policy
 User mounts : 3 active policy entries, 0 mount changes, 10 mount_get; longest-prefix match, ro/noexec enforced
 User snap   : none (0 B), 2 save, 4 restore, 2 discard; in-memory only
 User store  : formatted (9), 0/8 slots, 6 save, 4 load, 5 verify, 4 delete, 2 status, 1 format denied (syscalls 34-39)
 User fds    : 0 open fds, 0 active shared descriptions (peak 8 of 64), 5 dup, 2 dup2, 46 fcntl, 5 inherited, 3 close-on-spawn skipped; fds 3..10
-User fork   : 6 fork, 1 exec, 2 failed exec, 9 descriptors inherited by fork, 1 close-on-exec closed; deep-copied address spaces keep PIDs across exec
-User pipes  : 0 active of 8 (1024 B ring each), 11 pipe, 16 read (3775 B), 17 write (5823 B), 2 blocked reads, 2 blocked writes, 3 EOF reads, 2 broken writes, 2 would-block
+User fork   : 8 fork, 1 exec, 2 failed exec, 13 descriptors inherited by fork, 1 close-on-exec closed; deep-copied address spaces keep PIDs across exec
+User pipes  : 0 active of 8 (1024 B ring each), 17 pipe, 21 read (3785 B), 21 write (6856 B), 2 blocked reads, 2 blocked writes, 4 EOF reads, 2 broken writes, 2 would-block
+User poll   : 15 poll, 3 blocked, 1 timed out, 14 ready fds, 2 nval; POLLIN/POLLOUT on files and pipes
 ```
 
 (Modern BIOS and UEFI report the same deterministic `User tmpfs`, `User meta`,
-`User mounts`, `User snap`, `User store`, `User fds`, `User fork` and
-`User pipes` lines; PID, RTC-derived clock values, ABI write/yield counts and
-launch/wait/arg totals vary slightly between boots and editions. The
-deterministic assertions are in `scripts/test.ps1`.)
+`User mounts`, `User snap`, `User store`, `User fds`, `User fork`, `User pipes`
+and `User poll` lines; PID, RTC-derived clock values, ABI write/yield counts and
+launch/wait/arg totals vary slightly between boots and editions: the fresh
+Modern logs show 135 writes, 8 sleeps, 13 arg and 34 wait_status on Modern BIOS
+or 30 wait_status on Modern UEFI. The deterministic assertions are in
+`scripts/test.ps1`.)
 
 The `ramfs` command prints the immutable catalog (5 files, 3 executables) with
-Phase 20 totals:
+Phase 21 totals:
 
 ```text
 Initrd ramfs (read-only embedded files)
@@ -267,14 +311,14 @@ Initrd ramfs (read-only embedded files)
   Path                Kind      Bytes
   /bin/nano-user      exec      19168
   /bin/nano-helper    exec      12520
-  /bin/nano-cat       exec      61676
+  /bin/nano-cat       exec      65772
   /etc/motd           file         54
   /etc/version        file          7
-  Total: 5 files, 3 executables, 93425 bytes; immutable, no directories or allocation
+  Total: 5 files, 3 executables, 97521 bytes; immutable, no directories or allocation
 ```
 
 Modern prints the same catalog with `/bin/nano-user` 15264, `/bin/nano-helper`
-16824, `/bin/nano-cat` 57800 and `Total: 5 files, 3 executables, 89949 bytes`.
+16824, `/bin/nano-cat` 65992 and `Total: 5 files, 3 executables, 98141 bytes`.
 
 The `tmpfs` command after the disk self-test reports an empty overlay with
 limits, mounts, peaks and snapshot counters:
@@ -285,7 +329,7 @@ Writable tmpfs (heap-backed overlay; read-only initrd stays immutable)
   Total: 0 entries (0 dirs, 0 files, 0 unlinked-open), 0 bytes; heap 0 nodes, 0 B capacity
   Limits      : path <= 256 B, component <= 64 B, file <= 65536 B, mode mask 0777, ids <= 65534
   Mounts      : 3 active policy entries, longest-prefix matching (run 'mounts')
-  Peaks       : 13 nodes, 65600 B capacity; 59 data growths
+  Peaks       : 13 nodes, 65600 B capacity; 60 data growths
   Snapshot    : none (0 bytes), 3 saved, 10 restored, 3 discarded
 ```
 
@@ -306,9 +350,9 @@ With no ATA disk, check 20 skips the kernel store operations and still verifies
 the ring-3 no-disk rejection path (`[cat] store: no ATA disk,
 save/load/verify/delete rejected, format denied`), and the `User store` line
 reports `no ATA disk (0), 0/8 slots, 2 save, 1 load, 1 verify, 1 delete, 1
-status, 1 format denied (syscalls 34-39)`. Checks 21, 22 and 23 run identically
-with or without a disk, and the no-disk run still ends with
-`PHASE20 SELFTEST PASS`.
+status, 1 format denied (syscalls 34-39)`. Checks 21, 22, 23 and 24 run
+identically with or without a disk, and the no-disk run still ends with
+`PHASE21 SELFTEST PASS`.
 
 Diagnostics are written to **COM1 at 115200 8N1** and remain the authoritative
 test channel. Legacy mirrors output to VGA text; Modern draws the console in
@@ -366,7 +410,7 @@ Typical manual persistence session with a disk attached:
 
 ```text
 nano> store format
-nano> tmpfs write /persist phase20
+nano> tmpfs write /persist phase21
 nano> store save keep1
 nano> store list
 nano> store verify keep1
@@ -376,7 +420,7 @@ nano> store delete keep1
 Boot again with the same `-DiskPath` image to inspect it with `store list` and
 restore it with `store load keep1` after deleting or changing live tmpfs files.
 
-### Automated Phase 20 acceptance test
+### Automated Phase 21 acceptance test
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/test.ps1
@@ -391,19 +435,19 @@ output plus QEMU's `isa-debug-exit` code (33):
 2. Modern / BIOS + 2 MiB ATA disk: same main command set.
 3. Modern / UEFI x64 + 2 MiB ATA disk: same main command set.
 4. Legacy / BIOS selftest with **no** ATA disk: verifies the safe no-disk
-   `[20/23]`, `[21/23]`, `[22/23]` and `[23/23]` lines, the no-disk ring-3
-   probes, `PHASE20 SELFTEST PASS` and the no-disk `User store`/`User fds`/
-   `User fork`/`User pipes` lines.
+   `[20/24]`, `[21/24]`, `[22/24]`, `[23/24]` and `[24/24]` lines, the
+   no-disk ring-3 probes, `PHASE21 SELFTEST PASS` and the no-disk
+   `User store`/`User fds` line.
 5. Legacy / BIOS + PS/2 keyboard typed through QEMU's monitor (IRQ1 via PIC):
    `help` output including `store`, the `tmpfs` helpers and the updated
-   `selftest` description (mentioning shared descriptor, fork/exec and
-   anonymous pipe checks).
+   `selftest` description (mentioning shared descriptor, fork/exec, anonymous
+   pipe and poll readiness checks).
 6. Modern / BIOS + PS/2 keyboard (IRQ1 via IOAPIC): `help` then `mouse` to
    inspect routed GUI key events and the editor.
 7. Modern / BIOS + PS/2 mouse (IRQ12 via IOAPIC): pointer moves and left click
    through QEMU's monitor, then `mouse`.
 8. Legacy / BIOS persistent store, boot 1 on a fresh disk: `store format`,
-   `tmpfs write /persist phase20`, `store save keep1`, `store verify keep1`,
+   `tmpfs write /persist phase21`, `store save keep1`, `store verify keep1`,
    `store list`.
 9. Legacy / BIOS persistent store, boot 2 on the **same** disk image:
    `store list`, `tmpfs`, `store verify keep1`, `store load keep1`, `tmpfs`,
@@ -422,25 +466,27 @@ output plus QEMU's `isa-debug-exit` code (33):
     backup with magic `N17STORE`.
 
 For the three main disk configurations the harness checks QEMU exit code 33,
-the Phase 20 banner (`Nano OS 0.20.0`, `Phase 20 - anonymous pipes with
-blocking/nonblocking byte rings, EOF and broken-pipe wakeups`), the self-test
-`PHASE20 SELFTEST PASS` banner, the checked `/23` result lines including
-checks 17-23 and the exact check 20, check 21, check 22 and check 23 lines, the
-disk boot report and formatted store output, the `store list` footer, the
-ramfs/tmpfs/mounts/snapshot outputs, `User tmpfs`, `User meta`, `User mounts`,
-`User snap`, `User store : formatted (9), 0/8 slots, 6 save, 4 load, 5 verify,
-4 delete, 2 status, 1 format denied (syscalls 34-39)`, `User fds : 0 open fds,
-0 active shared descriptions (peak 8 of 64), 5 dup, 2 dup2, 46 fcntl, 5
-inherited, 3 close-on-spawn skipped; fds 3..10`, `User fork : 6 fork, 1 exec,
-2 failed exec, 9 descriptors inherited by fork, 1 close-on-exec closed;
-deep-copied address spaces keep PIDs across exec`, `User pipes : 0 active of 8
-(1024 B ring each), 11 pipe, 16 read (3775 B), 17 write (5823 B), 2 blocked
-reads, 2 blocked writes, 3 EOF reads, 2 broken writes, 2 would-block`, the
-expected architecture/firmware and display/timer/IRQ route lines,
-user-protection results and no `SELFTEST FAIL`. A passing run ends with:
+the Phase 21 banner (`Nano OS 0.21.0`, `Phase 21 - poll readiness multiplexing
+for files and pipes with blocking wakeups, timeouts, EOF/HUP and broken-pipe
+errors`), the self-test `PHASE21 SELFTEST PASS` banner, the checked `/24`
+result lines including checks 17-24 and the exact check 20, check 21, check 22,
+check 23 and check 24 lines, the disk boot report and formatted store output,
+the `store list` footer, the ramfs/tmpfs/mounts/snapshot outputs, `User tmpfs`,
+`User meta`, `User mounts`, `User snap`, `User store : formatted (9), 0/8
+slots, 6 save, 4 load, 5 verify, 4 delete, 2 status, 1 format denied (syscalls
+34-39)`, `User fds : 0 open fds, 0 active shared descriptions (peak 8 of 64), 5
+dup, 2 dup2, 46 fcntl, 5 inherited, 3 close-on-spawn skipped; fds 3..10`,
+`User fork : 8 fork, 1 exec, 2 failed exec, 13 descriptors inherited by fork, 1
+close-on-exec closed; deep-copied address spaces keep PIDs across exec`,
+`User pipes : 0 active of 8 (1024 B ring each), 17 pipe, 21 read (3785 B), 21
+write (6856 B), 2 blocked reads, 2 blocked writes, 4 EOF reads, 2 broken
+writes, 2 would-block`, `User poll : 15 poll, 3 blocked, 1 timed out, 14 ready
+fds, 2 nval; POLLIN/POLLOUT on files and pipes`, the expected
+architecture/firmware and display/timer/IRQ route lines, user-protection
+results and no `SELFTEST FAIL`. A passing run ends with:
 
 ```text
-=== All Phase 20 tests passed ===
+=== All Phase 21 tests passed ===
 ```
 
 Use `-SkipBuild` to test the ISOs already present in `dist/`. The runner also
@@ -506,7 +552,7 @@ kernel/core/                nano-core
   src/rtc.rs                CMOS RTC reader, boot latch, periodic resync, 64-bit/subsecond clock and self-test
   src/ramfs.rs              Read-only embedded initrd catalog, validation and status output
   src/tmpfs.rs              Heap-backed writable tmpfs tree, mount policy table, node metadata/permissions, timestamps, snapshots, validation and status output
-  src/user.rs               Initrd ELF loader, startup argv/envp stack, int 0x80 ABI (syscalls 1-45), shared file descriptions and descriptor table, anonymous pipe rings, fork/exec, spawn inheritance and task cleanup, spawnv, brk grow/shrink, fault/protection/initrd/tmpfs/process-runtime/store/shared-descriptor/fork-exec/pipe tests
+  src/user.rs               Initrd ELF loader, startup argv/envp stack, int 0x80 ABI (syscalls 1-46), shared file descriptions and descriptor table, anonymous pipe rings, poll readiness and POLL_WAIT wakeups, fork/exec, spawn inheritance and task cleanup, spawnv, brk grow/shrink, fault/protection/initrd/tmpfs/process-runtime/store/shared-descriptor/fork-exec/pipe/poll tests
   src/port.rs               x86 port I/O (byte and word)
   src/cpu.rs                CPUID decoding
   src/memory.rs             Memory-map formatting and totals
@@ -515,11 +561,11 @@ kernel/core/                nano-core
   src/heap.rs               First-fit free-list kernel heap and its self-test
   src/task/                 Task table, scheduler, tagged PIDs, FIFO wait/exit queues, zombies, orphan reaper, idle task, task-finish descriptor cleanup hook, fork/exec task frames
   src/frames.rs             4 KiB frame allocator and its self-test
-  src/selftest.rs           Twenty-three-check self-test driver
+  src/selftest.rs           Twenty-four-check self-test driver
   src/shell.rs              Serial command loop and store/tmpfs shell commands
 kernel/user/                nano-user (main), nano-helper and nano-cat ring-3 ELF programs and linker scripts
-  src/runtime.rs            Shared ring-3 syscall wrappers (syscalls 1-45, including dup/dup2/fcntl/fork/exec/pipe), startup argv/env accessors, formatting helpers and general free-list brk Heap allocator
-  src/cat.rs                Ring-3 tmpfs, metadata/permissions/mount policy, limit, snapshot, persistent-store, shared-descriptor (fds), fork/exec and anonymous-pipe (pipes) probes
+  src/runtime.rs            Shared ring-3 syscall wrappers (syscalls 1-46, including dup/dup2/fcntl/fork/exec/pipe/poll and PollFd), startup argv/env accessors, formatting helpers and general free-list brk Heap allocator
+  src/cat.rs                Ring-3 tmpfs, metadata/permissions/mount policy, limit, snapshot, persistent-store, shared-descriptor (fds), fork/exec, anonymous-pipe (pipes) and poll-readiness (poll) probes
   src/helper.rs             Ring-3 helper program, open-unlinked task-exit probe, inherited-descriptor (shared/unlinked/cloexec), pipe (pipeclosed/pipewrite) and execprobe modes
 kernel/legacy/              Nano OS Legacy: i686 kernel + Multiboot2 entry
 kernel/modern/              Nano OS Modern: x86-64 kernel + Limine requests
@@ -531,7 +577,7 @@ boot/limine/                Vendored Limine 12.11.3 binaries (BSD-2-Clause)
 
 scripts/build.ps1           Build kernels + ISOs
 scripts/run-qemu.ps1        Boot one ISO interactively or headless, optionally with -DiskPath
-scripts/test.ps1            Phase 20 acceptance test (12 cases including disk/reboot/corruption and anonymous pipes)
+scripts/test.ps1            Phase 21 acceptance test (12 cases including disk/reboot/corruption, anonymous pipes and poll readiness)
 scripts/generate-font.ps1   Host-side 8x16 font generator (development only)
 
 docs/phase1-report.md       Phase 1 results and bring-up notes
@@ -553,7 +599,8 @@ docs/phase16-report.md      Phase 16 mounts, policy, metadata, permissions, wide
 docs/phase17-report.md      Phase 17 persistent ATA snapshots, CRC32 integrity, multi-slot store and reboot/corruption recovery report
 docs/phase18-report.md      Phase 18 shared open-file descriptions, dup/dup2/fcntl, close-on-spawn, descriptor inheritance and 21-check self-test report
 docs/phase19-report.md      Phase 19 fork/exec, deep-copied address spaces, shared descriptors, close-on-exec and 22-check self-test report
-docs/phase20-report.md      Phase 20 anonymous pipes, bounded rings, blocking/nonblocking semantics, EOF/broken-pipe wakeups, fcntl F_SETFL and 23-check self-test report
+docs/phase20-report.md      Phase 20 anonymous pipes, bounded rings, blocking/nonblocking semantics, EOF/broken-pipe wakeups, fcntl F_SETFL and 24-check self-test report
+docs/phase21-report.md      Phase 21 poll readiness multiplexing, blocking wakeups, timeouts, EOF/HUP and broken-pipe errors with 24-check self-test report
 ```
 
 ## How the images boot
@@ -757,9 +804,37 @@ Modern draws to the Linear Framebuffer console.
   `PIPE_WRITE_BYTES`, `PIPE_BLOCKED_READS`, `PIPE_BLOCKED_WRITES`,
   `PIPE_EOF_READS`, `PIPE_BROKEN_WRITES` and `PIPE_WOULD_BLOCK` feed the
   `User pipes` diagnostics and `Stats`.
+- **Poll readiness (Phase 21).** `user.rs` adds `SYS_POLL = 46`, flags
+  `POLLIN = 0x0001`, `POLLOUT = 0x0004`, `POLLERR = 0x0008`, `POLLHUP = 0x0010`,
+  `POLLNVAL = 0x0020`, `MAX_POLL_FDS = 16` and a global `POLL_WAIT: WaitQueue`.
+  `SYS_POLL(a, b, c)` increments `POLL_CALLS`, rejects `count > 16` or a nonzero
+  count whose `count * 8` byte array is not user-writable (`-1` and
+  `INVALID_CALLS`), normalizes the signed 32-bit timeout via `c as u32 as i32`
+  and calls `poll_wait_impl()`. `poll_entry_revents(fd, events)` returns 0 for
+  negative fds; for console fds 1 and 2 it returns `POLLOUT` when requested;
+  for any other descriptor it resolves the caller's live fd (else `POLLNVAL`).
+  Initrd/tmpfs descriptions report `POLLIN` when readable and requested and
+  `POLLOUT` when writable and requested; pipe read descriptions report
+  `POLLIN` when data is buffered or writers reach zero (if requested) and
+  always report `POLLHUP` once writers reach zero; pipe write descriptions
+  report `POLLOUT` when requested, readers remain and ring space exists, and
+  always report `POLLERR` once readers reach zero; missing pipe slots or other
+  kinds report `POLLNVAL`. `poll_evaluate()` scans the 8-byte records with
+  unaligned `i32 fd` @0, `u16 events` @4 and `u16 revents` @6 and returns
+  `(ready_entries, nval_entries)`. `poll_timeout_ticks()` maps negative
+  milliseconds to `None` (deadline `u32::MAX`), and nonnegative values to
+  `(ms + 9) / 10` rounded up to 10 ms ticks capped at 1,000,000. The wait loop
+  commits `revents` and returns the ready count immediately when nonzero; a
+  zero timeout returns 0 immediately; otherwise it checks the tick deadline
+  (counting `POLL_TIMEOUTS` when a positive timeout actually expired) and sleeps
+  on `POLL_WAIT` via `task::wait_on` with a readiness-predicate recheck. Pipe
+  reads freeing space, pipe writes adding data and pipe end releases in
+  `pipe_end_release` wake `POLL_WAIT` when state changes. Successful returns
+  accumulate `POLL_READY_FDS`/`POLL_NVAL`, and blocking waits increment
+  `POLL_BLOCKED` once per call; these counters feed `Stats` and `User poll`.
 - **Syscall ABI additions.** Syscalls 1-33 are unchanged in argument/result
   shape. Phase 17 adds syscalls 34-39, Phase 18 adds syscalls 40-42, Phase 19
-  adds syscalls 43-44 and Phase 20 adds syscall 45:
+  adds syscalls 43-44, Phase 20 adds syscall 45 and Phase 21 adds syscall 46:
 
   | # | Name | Arguments | Result |
   | --- | --- | --- | --- |
@@ -775,6 +850,7 @@ Modern draws to the Linear Framebuffer console.
   | 43 | `fork` | - | child tagged PID or `-1` |
   | 44 | `exec` | packed `spawnv` block pointer, optional arg word in `c` | does not return on success; `-1` on failure |
   | 45 | `pipe` | flags (`PIPE_CLOEXEC` 1, `PIPE_NONBLOCK` 2), 8-byte output pointer | `0` with two `u32` fds (read, write) written, or `-1` |
+  | 46 | `poll` | `PollFd` array pointer, count (0..16), timeout in ms (signed 32-bit in `c`) | ready entry count, `0` on timeout, or `-1` |
 
   `store_verify` writes CRC32 u32 LE @0 and length u32 LE @4. `store_status`
   writes present/formatted/recovered bytes @0/@1/@2, reserved byte @3, then 11
@@ -788,7 +864,14 @@ Modern draws to the Linear Framebuffer console.
   `F_GETFL` reports access mode plus `O_APPEND`/`O_NONBLOCK`, and `F_SETFL`
   accepts only `O_NONBLOCK = 32` on `KIND_PIPE` descriptions (invalid fds,
   commands, kinds or bits increment the rejected counter and return `-1`).
-  `fork` takes no arguments and returns the child's tagged PID in the parent or
+  `poll` takes a writable array of `count` 8-byte records (`fd: i32` @0,
+  `events: i16` @4, `revents: i16` @6) with `count <= 16` and writes every
+  entry's `revents`; the timeout is a signed 32-bit millisecond value placed in
+  `c` (negative waits indefinitely, `0` probes, positive rounds up to 10 ms
+  ticks capped at 1,000,000 ticks) and the result is the number of entries with
+  nonzero `revents`, `0` on timeout or `-1` for invalid pointer/count (invalid
+  individual fds instead yield `POLLNVAL` and count as ready). `fork` takes no
+  arguments and returns the child's tagged PID in the parent or
   0 in the child frame; `exec` uses the existing 512-byte packed `spawnv` block
   (canonical NUL-terminated path plus up to seven extra argument strings
   terminated by an empty string) and receives its legacy argument word in the
@@ -799,7 +882,7 @@ Modern draws to the Linear Framebuffer console.
   allocation failure), writes read then write `u32` fd values and returns `0`.
   Ring-3 names/wrappers live in `kernel/user/src/runtime.rs` (including
   `dup`, `dup2`, `fcntl`, `set_cloexec`, `fork`, `getpid`, `execv`,
-  `execv_args` and `pipe_flags`).
+  `execv_args`, `pipe_flags` and `poll`/`PollFd`).
 - **Unchanged ABI pieces.** The 32-byte `stat` record (`kind` u8 @0, `source`
   u8 @1, `mode` u16 @2, `uid` u16 @4, `gid` u16 @6, `size` u64 @8..16,
   `created`/`modified`/`accessed` u32 @16/@20/@24, `open_refs` u32 @28) and
@@ -809,143 +892,150 @@ Modern draws to the Linear Framebuffer console.
   `O_RDWR=2`, `O_CREAT=4`, `O_TRUNC=8`, `O_APPEND=16`; `O_NONBLOCK=32` is not
   accepted by `open` and exists only as a pipe-creation/F_SETFL flag. Startup
   vectors keep at most seven extra args of 64 bytes, a 512-byte packed `spawnv`
-  block and the fixed environment `OS=Nano OS`, `VERSION=0.20.0`, `PATH=/bin`,
+  block and the fixed environment `OS=Nano OS`, `VERSION=0.21.0`, `PATH=/bin`,
   `ARCH=x86-64`/`i686`.
-- **Diagnostics, checks 20-23 and ring-3 programs.** `tmpfs::validate` still
+- **Diagnostics, checks 20-24 and ring-3 programs.** `tmpfs::validate` still
   reset/validate/reset cycles through defaults, policy matching, metadata,
   permissions, limits, snapshots and cleanup. `selftest.rs` invokes check 20
   `user::run_store_selftest()` after check 19, check 21
   `user::run_descriptor_selftest()` after check 20, check 22
-  `user::run_fork_exec_selftest()` after check 21 and check 23
-  `user::run_pipe_selftest()` after check 22; `shell.rs` prints
-  `PHASE20 SELFTEST PASS/FAIL`. `cat.rs` retains `check_store()` (invoked by
+  `user::run_fork_exec_selftest()` after check 21, check 23
+  `user::run_pipe_selftest()` after check 22 and check 24
+  `user::run_poll_selftest()` after check 23; `shell.rs` prints
+  `PHASE21 SELFTEST PASS/FAIL`. `cat.rs` retains `check_store()` (invoked by
   `/bin/nano-cat store`, exits 7), `check_descriptors()` (invoked by
-  `/bin/nano-cat fds`, exits 9) and `check_fork_exec()` (invoked by
-  `/bin/nano-cat forkexec`, exits 10) and adds `check_pipes()` (invoked by
-  `/bin/nano-cat pipes`, exits 11) covering blocking/nonblocking ring I/O,
-  partial/wrapped writes, EOF/broken-pipe wake-ups, `PIPE_CLOEXEC` spawn
-  exclusion, inherited pipe writers and `fcntl` flags. `helper.rs` retains the
-  `unlinked` task-exit probe, `inherit shared|unlinked|cloexec` modes and
-  `execprobe` (exits 10) and adds `pipeclosed` (exits 3, or 4 on mismatch) and
-  `inherit pipewrite` (writes `spawn` then exits 3). The boot report and `user`
-  output include the store section, `User store`, `User fds`, `User fork` and
-  `User pipes` counters.
+  `/bin/nano-cat fds`, exits 9), `check_fork_exec()` (invoked by
+  `/bin/nano-cat forkexec`, exits 10) and `check_pipes()` (invoked by
+  `/bin/nano-cat pipes`, exits 11) and adds `check_poll()` (invoked by
+  `/bin/nano-cat poll`, exits 12) covering argument rejection, pipe/file
+  readiness, blocking wakeups by forked writers and readers, timeouts, EOF/HUP,
+  broken-pipe ERR and NVAL. `helper.rs` retains the `unlinked` task-exit probe,
+  `inherit shared|unlinked|cloexec` modes, `execprobe` (exits 10), `pipeclosed`
+  (exits 3, or 4 on mismatch) and `inherit pipewrite` (writes `spawn` then
+  exits 3). The boot report and `user` output include the store section,
+  `User store`, `User fds`, `User fork`, `User pipes` and `User poll` counters.
 
 ## Measured results
 
-Artifacts from the verified Phase 20 release build (release, via
+Artifacts from the verified Phase 21 release build (release, via
 `scripts/build.ps1`):
 
 | Artifact | Size |
 | --- | --- |
-| `dist/NanoOS-Legacy.iso` | 1,007,616 bytes (492 image sectors) |
-| `dist/NanoOS-Modern.iso` | 9,422,848 bytes (4,601 image sectors) |
-| `nano-kernel-legacy` (i686 ELF) | 265,856 bytes |
-| `nano-kernel-modern` (x86-64 ELF) | 291,568 bytes |
+| `dist/NanoOS-Legacy.iso` | 1,015,808 bytes (496 image sectors) |
+| `dist/NanoOS-Modern.iso` | 9,435,136 bytes (4,607 image sectors) |
+| `nano-kernel-legacy` (i686 ELF) | 274,048 bytes |
+| `nano-kernel-modern` (x86-64 ELF) | 303,856 bytes |
 | `nano-user` (i686 ELF) | 19,168 bytes |
 | `nano-helper` (i686 ELF) | 12,520 bytes |
-| `nano-cat` (i686 ELF) | 61,676 bytes |
+| `nano-cat` (i686 ELF) | 65,772 bytes |
 | `nano-user` (x86-64 ELF) | 15,264 bytes |
 | `nano-helper` (x86-64 ELF) | 16,824 bytes |
-| `nano-cat` (x86-64 ELF) | 57,800 bytes |
-| `dist/phase20-build.log` | 6,626 bytes |
-| `dist/phase20-unit.log` | 2,530 bytes |
-| `dist/phase20-acceptance.log` | 17,128 bytes |
-| `dist/phase20-serial-legacy-bios.txt` | 19,286 bytes |
-| `dist/phase20-serial-modern-bios.txt` | 22,752 bytes |
-| `dist/phase20-serial-modern-uefi.txt` | 24,799 bytes |
+| `nano-cat` (x86-64 ELF) | 65,992 bytes |
+| `dist/phase21-build.log` | 6,626 bytes |
+| `dist/phase21-unit.log` | 2,482 bytes |
+| `dist/phase21-acceptance.log` | 17,128 bytes |
+| `dist/phase21-serial-legacy-bios.txt` | 19,761 bytes |
+| `dist/phase21-serial-modern-bios.txt` | 23,229 bytes |
+| `dist/phase21-serial-modern-uefi.txt` | 25,274 bytes |
 
 Image hashes recorded from the built ISOs:
 
 ```text
-NanoOS-Legacy.iso  SHA-256 E74014B9ABD2E6D9E5BF3287832674FE44AE4735BC93882EEA63938BB9CBDA02
-NanoOS-Modern.iso  SHA-256 B5B36A4DEFE37A8AAEF30769403D39E331EAA2DF8D904A3BD253EFC666C09D7C
+NanoOS-Legacy.iso  SHA-256 FDF2858BF0DD858E92E4EC75F5CD7AD7D420486C5E5BAB30B3F4EF251EAC4201
+NanoOS-Modern.iso  SHA-256 233F9BF0498C5FAA9C57C8D78948BE6580D63807CBB744DC1F199690879B6CDD
 ```
 
-The embedded initrd totals **93,425 bytes on Legacy** (19,168 + 12,520 +
-61,676 + 54 + 7) and **89,949 bytes on Modern** (15,264 + 16,824 + 57,800 +
+The embedded initrd totals **97,521 bytes on Legacy** (19,168 + 12,520 +
+65,772 + 54 + 7) and **98,141 bytes on Modern** (15,264 + 16,824 + 65,992 +
 54 + 7).
 
-Comparison with Phase 19:
+Comparison with Phase 20:
 
-| Metric | Phase 19 | Phase 20 | Difference |
+| Metric | Phase 20 | Phase 21 | Difference |
 | --- | --- | --- | --- |
-| Legacy ISO | 999,424 B | 1,007,616 B | +8,192 B |
-| Modern ISO | 9,414,656 B | 9,422,848 B | +8,192 B |
-| Legacy kernel | 257,664 B | 265,856 B | +8,192 B |
-| Modern kernel | 283,376 B | 291,568 B | +8,192 B |
+| Legacy ISO | 1,007,616 B | 1,015,808 B | +8,192 B |
+| Modern ISO | 9,422,848 B | 9,435,136 B | +12,288 B |
+| Legacy kernel | 265,856 B | 274,048 B | +8,192 B |
+| Modern kernel | 291,568 B | 303,856 B | +12,288 B |
 | i686 `nano-user` | 19,168 B | 19,168 B | 0 B |
 | i686 `nano-helper` | 12,520 B | 12,520 B | 0 B |
-| i686 `nano-cat` | 57,580 B | 61,676 B | +4,096 B |
+| i686 `nano-cat` | 61,676 B | 65,772 B | +4,096 B |
 | x86-64 `nano-user` | 15,264 B | 15,264 B | 0 B |
 | x86-64 `nano-helper` | 16,824 B | 16,824 B | 0 B |
-| x86-64 `nano-cat` | 53,704 B | 57,800 B | +4,096 B |
-| Embedded initrd (Legacy) | 89,329 B | 93,425 B | +4,096 B |
-| Embedded initrd (Modern) | 85,853 B | 89,949 B | +4,096 B |
-| Legacy BIOS serial log | 18,666 B | 19,286 B | +620 B |
-| Modern BIOS serial log | 22,134 B | 22,752 B | +618 B |
-| Modern UEFI serial log | 24,179 B | 24,799 B | +620 B |
+| x86-64 `nano-cat` | 57,800 B | 65,992 B | +8,192 B |
+| Embedded initrd (Legacy) | 93,425 B | 97,521 B | +4,096 B |
+| Embedded initrd (Modern) | 89,949 B | 98,141 B | +8,192 B |
+| Legacy BIOS serial log | 19,286 B | 19,761 B | +475 B |
+| Modern BIOS serial log | 22,752 B | 23,229 B | +477 B |
+| Modern UEFI serial log | 24,799 B | 25,274 B | +475 B |
 
-The kernel growth carries the eight `Pipe` rings (8 x 1,024 bytes of data plus
-bookkeeping), wait-queue arrays, `SYS_PIPE`/`F_SETFL` handling,
-blocking/nonblocking ring logic, pipe counters/diagnostics and check 23;
-`nano-cat` grew for `check_pipes()` and its wrapper usage, while `nano-user`
-and `nano-helper` ELF sizes did not change.
+The kernel growth carries the global `POLL_WAIT` queue, `SYS_POLL`
+validation/dispatch, readiness evaluation for regular files/pipes/console,
+timeout conversion and wait loop, `POLL_WAIT` wake calls in pipe paths, poll
+counters/diagnostics and check 24; `nano-cat` grew for `check_poll()` and its
+wrapper usage, while `nano-user` and `nano-helper` ELF sizes did not change.
 
-Additional measured results from the fresh Phase 20 logs:
+Additional measured results from the fresh Phase 21 logs:
 
 - **Build and unit tests:** release build succeeded with no warnings from
   Nano OS sources (only the known `core` future-incompatibility notice);
   `cargo test -p nano-image-builder --release` passed **9/9**, `0 failed`.
 - **Acceptance:** `scripts/test.ps1 -SkipBuild` passed **12/12** QEMU cases
-  with exit code 33, ending with `=== All Phase 20 tests passed ===`, and
+  with exit code 33, ending with `=== All Phase 21 tests passed ===`, and
   reported `PASS: primary superblock at LBA 0 was repaired to match backup LBA
   1.` (The 12 cases are the three main disk configurations, the no-disk
   selftest, the keyboard/mouse cases and the persistent-store reboot and
   corruption cases.)
 - **All three main disk configurations** (Legacy BIOS, Modern BIOS, Modern
-  UEFI) reported **23/23** checks `PASS` and `PHASE20 SELFTEST PASS`, with the
+  UEFI) reported **24/24** checks `PASS` and `PHASE21 SELFTEST PASS`, with the
   identical new check line:
-  `[23/23] anonymous pipes    : PASS (ring-3 probe exit 11, 11 pipe, 16 read/17 write calls, 3775 B read/5823 B written, 2 blocked reads, 2 blocked writes, 3 EOF reads, 2 broken writes, 2 would-block, pipes 0/8 active, descriptors 0/0 active, peak 8 of 64, tmpfs empty, reaped)`.
-  The probe printed `[cat] startup: argc=2 argv=[/bin/nano-cat, pipes]` and
-  `[cat] pipes: blocking/nonblocking ring, fork/spawn transfers, EOF/broken
-  wakeups, cloexec and fcntl ok`. Check 20, check 21 and check 22 retained
-  their results under `/23` numbering (shown in the output above).
-- **No-disk acceptance case:** the dedicated Legacy BIOS run printed
+  `[24/24] poll readiness      : PASS (ring-3 probe exit 12, 15 poll, 3 blocked, 1 timeout, 14 ready fds, 2 nval, pipes 0/8 active, descriptors 0/0 active, peak 8 of 64, tmpfs empty, reaped)`.
+  The probe printed `[cat] startup: argc=2 argv=[/bin/nano-cat, poll]` and
+  `[cat] poll: pipes/files readiness, blocking fork wakeups, timeout, EOF/HUP,
+  ERR and NVAL ok`. Checks 20-23 retained their results under `/24` numbering:
+  `[20/24] persistent store     : PASS (CRC32 0xcbf43926, ATA 4096 sectors,
+  slots 8, snapshots 63/106 B, verify ok, restore a/b ok, corrupt payload
+  rejected, backup recovered, ring-3 probe exit 7, save 6 load 4 verify 5
+  delete 4 status 2, format denied, store 4 save/4 load, tmpfs empty)`,
+  `[21/24] shared descriptors  : PASS (ring-3 probe exit 9, fds 3..10, 5 dup,
+  2 dup2, 16 fcntl, 3 inherited, 1 close-on-spawn skipped, descriptors 0/0
+  active, peak 8 of 64, tmpfs empty, reaped)`,
+  `[22/24] fork and exec        : PASS (ring-3 probe exit 10, 3 fork, 1 exec,
+  2 failed exec rolled back, 3 fds inherited by fork, 1 cloexec closed on exec,
+  descriptors 0/0 active, tmpfs empty, reaped)` and
+  `[23/24] anonymous pipes    : PASS (ring-3 probe exit 11, 11 pipe, 16
+  read/17 write calls, 3775 B read/5823 B written, 2 blocked reads, 2 blocked
+  writes, 3 EOF reads, 2 broken writes, 2 would-block, pipes 0/8 active,
+  descriptors 0/0 active, peak 8 of 64, tmpfs empty, reaped)`.
+- **No-disk acceptance case:** the dedicated Legacy BIOS run passed with
   `Disk        : none detected on the primary IDE channel`,
   `Store       : unavailable; tmpfs snapshots remain in-memory only`,
   `[cat] store: no ATA disk, save/load/verify/delete rejected, format denied`,
-  `[20/23] persistent store     : PASS (CRC32 0xcbf43926, no ATA disk: kernel ops skipped, ring-3 probe exit 7, save 2 load 1 verify 1 delete 1 status 1, format denied, tmpfs empty)`,
-  the same check 21-23 lines, `PHASE20 SELFTEST PASS`,
-  `Total: 0 entries (0 dirs, 0 files, 0 unlinked-open), 0 bytes; heap 0 nodes, 0 B capacity`,
-  `Snapshot    : none (0 bytes), 3 saved, 6 restored, 3 discarded`,
-  `User store  : no ATA disk (0), 0/8 slots, 2 save, 1 load, 1 verify, 1 delete, 1 status, 1 format denied (syscalls 34-39)`,
-  `User fds    : 0 open fds, 0 active shared descriptions (peak 8 of 64), 5 dup, 2 dup2, 46 fcntl, 5 inherited, 3 close-on-spawn skipped; fds 3..10`,
-  `User fork   : 6 fork, 1 exec, 2 failed exec, 9 descriptors inherited by fork, 1 close-on-exec closed; deep-copied address spaces keep PIDs across exec`
-  and `User pipes  : 0 active of 8 (1024 B ring each), 11 pipe, 16 read (3775 B), 17 write (5823 B), 2 blocked reads, 2 blocked writes, 3 EOF reads, 2 broken writes, 2 would-block`.
-- **Persistence across reboot (Legacy BIOS, same 2 MiB image):** boot 1 printed
-  `Store formatted: 8 slots x 320 sectors, primary and backup superblocks
-  written`, `tmpfs file written: /persist (7 bytes)`, `Snapshot 'keep1' saved:
-  62 bytes, CRC32 0xbd85187d, slot 0`, `Snapshot 'keep1' verified: slot 0, 62
-  bytes, CRC32 0xbd85187d, saved 851364996` and `Total: 1 of 8 slots used, 62
-  B; generation 2, primary+backup superblocks valid`. Boot 2 printed
-  `Store       : formatted, generation 2, 1/8 named snapshots, 62 B stored`,
-  verified and loaded `keep1` (`62 bytes, CRC32 0xbd85187d; live tmpfs
-  replaced`), reported `tmpfs /persist (7 bytes): phase20`, `Total: 1 entries
-  (0 dirs, 1 files, 0 unlinked-open), 7 bytes; heap 1 nodes, 7 B capacity`,
-  `Snapshot    : none (0 bytes), 0 saved, 1 restored, 0 discarded`, deleted
-  `keep1` to `(no snapshots)` and ended at `Total: 0 of 8 slots used, 0 B;
-  generation 3, primary+backup superblocks valid`.
+  `[20/24] persistent store     : PASS (CRC32 0xcbf43926, no ATA disk: kernel
+  ops skipped, ring-3 probe exit 7, save 2 load 1 verify 1 delete 1 status 1,
+  format denied, tmpfs empty)`, PASS results for checks 21-24 (including
+  `[24/24] poll readiness      : PASS`), `PHASE21 SELFTEST PASS`,
+  `Snapshot    : none (0 bytes), 3 saved, 6 restored, 3 discarded` and
+  `User store  : no ATA disk (0), 0/8 slots, 2 save, 1 load, 1 verify, 1
+  delete, 1 status, 1 format denied (syscalls 34-39)`.
+- **Persistence across reboot (Legacy BIOS, same 2 MiB image):** the harness
+  verified the Phase 21 banner and store messages: boot 1 saved `keep1` (62
+  bytes, CRC32 `0x...`, slot 0) with `tmpfs write /persist phase21` and ended
+  at `Total: 1 of 8 slots used, 62 B; generation 2, primary+backup superblocks
+  valid`; boot 2 verified and loaded `keep1`, reported `tmpfs /persist (7
+  bytes): phase21`, `Total: 1 entries (0 dirs, 1 files, 0 unlinked-open), 7
+  bytes; heap 1 nodes, 7 B capacity`, `Snapshot    : none (0 bytes), 0 saved, 1
+  restored, 0 discarded`, deleted `keep1` and ended at `Total: 0 of 8 slots
+  used, 0 B; generation 3, primary+backup superblocks valid`.
 - **Corruption and recovery across boots (Modern UEFI, same 2 MiB image):**
-  boot 1 saved `keep1` (62 B, CRC32 `0xa93ea53e`, slot 0) and `keep2` (57 B,
-  CRC32 `0xc067a302`, slot 1), ending at `Total: 2 of 8 slots used, 119 B;
-  generation 3, primary+backup superblocks valid`. After flipping payload byte
-  20 of slot 0, boot 2 reported `Store       : formatted, generation 3, 2/8
-  named snapshots, 119 B stored`, printed `Store verify 'keep1' failed:
-  integrity check failed (CRC32 or snapshot structure)`, verified `keep2`
-  (`slot 1, 57 bytes, CRC32 0xc067a302`), printed `Store load 'keep1' failed:
-  integrity check failed (CRC32 or snapshot structure)`, left tmpfs at `Total:
-  0 entries ...`, deleted `keep1` and ended at `Total: 1 of 8 slots used, 57 B;
+  boot 1 saved `keep1` (62 B, slot 0) and `keep2` (57 B, slot 1), ending at
+  `Total: 2 of 8 slots used, 119 B; generation 3, primary+backup superblocks
+  valid`. After flipping payload byte 20 of slot 0, boot 2 rejected `keep1`
+  with `integrity check failed (CRC32 or snapshot structure)` on verify and
+  load, verified `keep2` (`slot 1, 57 bytes, CRC32 0x...`), left tmpfs at
+  `Total: 0 entries (0 dirs, 0 files, 0 unlinked-open), 0 bytes; heap 0 nodes, 0
+  B capacity`, deleted `keep1` and ended at `Total: 1 of 8 slots used, 57 B;
   generation 4, primary+backup superblocks valid`. After zeroing LBA 0, boot 3
   printed `Store       : formatted, generation 4, 1/8 named snapshots, 57 B
   stored; recovered from backup superblock` and `Counters    : 0 format, 0
@@ -953,38 +1043,51 @@ Additional measured results from the fresh Phase 20 logs:
   recoveries`, verified and deleted `keep2` (ending at `Total: 0 of 8 slots
   used, 0 B; generation 5, primary+backup superblocks valid`), and the harness
   confirmed LBA 0 matched LBA 1 byte-for-byte with magic `N17STORE`.
-- **`ramfs` catalog:** 5 files, 3 executables with totals `93425 bytes`
-  (Legacy) and `89949 bytes` (Modern); the file sizes matched the ELF sizes in
+- **`ramfs` catalog:** 5 files, 3 executables with totals `97521 bytes`
+  (Legacy) and `98141 bytes` (Modern); the file sizes matched the ELF sizes in
   the table above.
 - **`tmpfs` summary after the disk self-test (all three main configurations):**
   `Total: 0 entries (0 dirs, 0 files, 0 unlinked-open), 0 bytes; heap 0 nodes,
-  0 B capacity`, `Limits      : path <= 256 B, component <= 64 B, file <= 65536 B, mode mask 0777, ids <= 65534`,
-  `Mounts      : 3 active policy entries, longest-prefix matching (run 'mounts')`,
-  `Peaks       : 13 nodes, 65600 B capacity; 59 data growths` and
-  `Snapshot    : none (0 bytes), 3 saved, 10 restored, 3 discarded`. `mounts`
-  reported 3 entries and `Total: 3 mount(s), 8 slot(s)`; `store` reported
-  `Store       : formatted, generation 9, 0/8 named snapshots, 0 B stored; recovered from backup superblock`
-  and `Counters    : 1 format, 4 save, 4 load, 6 verify, 4 delete, 2 corrupt, 0 I/O errors, 1 backup recoveries`.
+  0 B capacity`, `Limits      : path <= 256 B, component <= 64 B, file <= 65536
+  B, mode mask 0777, ids <= 65534`, `Mounts      : 3 active policy entries,
+  longest-prefix matching (run 'mounts')`, `Peaks       : 13 nodes, 65600 B
+  capacity; 60 data growths` and `Snapshot    : none (0 bytes), 3 saved, 10
+  restored, 3 discarded`. `mounts` reported 3 entries and `Total: 3 mount(s), 8
+  slot(s)`; `store` reported `Store       : formatted, generation 9, 0/8 named
+  snapshots, 0 B stored; recovered from backup superblock` and `Counters    :
+  1 format, 4 save, 4 load, 6 verify, 4 delete, 2 corrupt, 0 I/O errors, 1
+  backup recoveries`.
 - **`user` counters on all three main disk configurations:** identical
-  `User tmpfs  : 0 live nodes (0 dirs, 0 files, 0 unlinked-open, 0 B stored, 0 B capacity, 64 KiB cap), 49 create, 26 mkdir, 26 rmdir, 8 rename, 3 truncate, 68 file writes (254 bytes), 70 seek, 46 unlink`;
+  deterministic `User tmpfs  : 0 live nodes (0 dirs, 0 files, 0 unlinked-open,
+  0 B stored, 0 B capacity, 64 KiB cap), 50 create, 26 mkdir, 26 rmdir, 8
+  rename, 3 truncate, 69 file writes (258 bytes), 70 seek, 47 unlink`;
   `User meta   : 42 stat, 22 chmod, 0 chown, 6 utimens`;
   `User mounts : 3 active policy entries, 0 mount changes, 10 mount_get`;
   `User snap   : none (0 B), 2 save, 4 restore, 2 discard`;
-  `User store  : formatted (9), 0/8 slots, 6 save, 4 load, 5 verify, 4 delete, 2 status, 1 format denied (syscalls 34-39)`;
-  `User fds    : 0 open fds, 0 active shared descriptions (peak 8 of 64), 5 dup, 2 dup2, 46 fcntl, 5 inherited, 3 close-on-spawn skipped; fds 3..10`;
-  `User fork   : 6 fork, 1 exec, 2 failed exec, 9 descriptors inherited by fork, 1 close-on-exec closed; deep-copied address spaces keep PIDs across exec`;
-  `User pipes  : 0 active of 8 (1024 B ring each), 11 pipe, 16 read (3775 B), 17 write (5823 B), 2 blocked reads, 2 blocked writes, 3 EOF reads, 2 broken writes, 2 would-block`
-  and `User initrd : 5 files (3 executables), 95 open, 72 read (536 bytes), 126 close, 71 brk (last 0x20100000, 28 heap pages mapped, 28 released)`.
-  `User ELF` reported `19168 + 12520 + 61676` bytes on Legacy and
-  `15264 + 16824 + 57800` bytes on Modern; `User ABI`/`User launch` values
-  differ slightly between boots/editions (for example 132 writes / 14 yield /
-  29 wait_status on Legacy versus 133 writes / 10 yield / 25 wait_status on
-  Modern BIOS, and varying PIDs/clock values).
-- **Earlier checks remain passing:** checks 1-22 were retained or renumbered
-  to `/23`; all 23 checks report `PASS` on the three main disk configurations.
+  `User store  : formatted (9), 0/8 slots, 6 save, 4 load, 5 verify, 4 delete,
+  2 status, 1 format denied (syscalls 34-39)`;
+  `User fds    : 0 open fds, 0 active shared descriptions (peak 8 of 64), 5
+  dup, 2 dup2, 46 fcntl, 5 inherited, 3 close-on-spawn skipped; fds 3..10`;
+  `User fork   : 8 fork, 1 exec, 2 failed exec, 13 descriptors inherited by
+  fork, 1 close-on-exec closed; deep-copied address spaces keep PIDs across
+  exec`;
+  `User pipes  : 0 active of 8 (1024 B ring each), 17 pipe, 21 read (3785 B),
+  21 write (6856 B), 2 blocked reads, 2 blocked writes, 4 EOF reads, 2 broken
+  writes, 2 would-block`;
+  `User poll   : 15 poll, 3 blocked, 1 timed out, 14 ready fds, 2 nval;
+  POLLIN/POLLOUT on files and pipes`; and `User initrd : 5 files (3
+  executables), 97 open, 72 read (536 bytes), 144 close, 71 brk (last
+  0x20100000, 28 heap pages mapped, 28 released)`. `User ELF` reported `19168 +
+  12520 + 65772` bytes on Legacy and `15264 + 16824 + 65992` bytes on Modern.
+  `User ABI`/`User launch` values vary slightly between boots and editions (for
+  example the fresh Legacy log shows 134 writes / 14 yield / 31 wait_status and
+  the Modern logs show 135 writes / 8 sleep / 34 wait_status on BIOS or 30
+  wait_status on UEFI, with differing PIDs and clock values).
+- **Earlier checks remain passing:** checks 1-23 were retained or renumbered
+  to `/24`; all 24 checks report `PASS` on the three main disk configurations.
 - RTC timestamps, COM1 IRQ counts and boot addresses vary between boots, as
   expected; the deterministic assertions are those in `scripts/test.ps1` and
-  the canonical serial logs saved under `dist/phase20-serial-*.txt`.
+  the canonical serial logs saved under `dist/phase21-serial-*.txt`.
 
 ## Known limitations
 
@@ -1028,19 +1131,35 @@ Additional measured results from the fresh Phase 20 logs:
 - **Pipe scope (Phase 20):** only anonymous, in-kernel byte-ring pipes exist.
   There are at most eight live pipes (`MAX_PIPES = 8`), each with a fixed
   1,024-byte ring and no runtime resize (`F_GETPIPE_SZ`/`F_SETPIPE_SZ`), named
-  FIFOs, sockets, `socketpair`, `poll`/`select`/`epoll`, asynchronous or
+  FIFOs, sockets, `socketpair`, `select`/`epoll`, asynchronous or
   signal-driven I/O, `splice`/`tee`/`vmsplice`, `pipe2` or descriptor passing.
   A write larger than the free ring space transfers and returns the immediate
   partial count rather than retrying; writes block only on a completely full
   ring and nonblocking full-ring writes return `-1`. Pipes hold 1,024 bytes
   each and reset once both end-description counts reach zero; there is no
   filesystem entry, permission/owner metadata or priority control.
-- **Process, descriptor, allocator, scheduling and user-mode scope:** Phase 20
-  adds anonymous pipes on the shared descriptor model, `SYS_PIPE` (45),
+- **Poll scope (Phase 21):** `SYS_POLL` accepts at most 16 `PollFd` entries and
+  reports readiness only (`POLLIN`/`POLLOUT`/`POLLERR`/`POLLHUP`/`POLLNVAL`);
+  it is not a general `select`/`epoll`/`poll`-priority replacement, has no
+  per-fd wait registrations (all pollers sleep on one global `POLL_WAIT` FIFO
+  woken by any pipe state change), no edge-triggered mode and no support for
+  timeout precision finer than the 10 ms scheduler tick (positive timeouts
+  round up). Poll readiness reflects current descriptor/pipe state rather than
+  consuming data or reserving space, so another task can change readiness
+  before the caller acts. Console fd 0, read-only/execute-only open modes,
+  directory kinds and any future file kinds other than initrd/tmpfs/pipe report
+  `POLLNVAL`; only console write descriptors 1 and 2 are recognized. Negative
+  timeouts wait indefinitely with deadline `u32::MAX`.
+- **Process, descriptor, allocator, scheduling and user-mode scope:** Phase 21
+  adds `SYS_POLL` (46) and descriptor readiness multiplexing over the shared
+  descriptor model, including the Phase 20 anonymous pipes, `SYS_PIPE` (45),
   `PIPE_CLOEXEC`/`PIPE_NONBLOCK` and `fcntl` `F_SETFL` for `O_NONBLOCK` on
-  pipe descriptions only. `fork`/`exec` keep deep-copied whole-window address
-  spaces, preserved PID/parent across `exec`, close-on-exec cleanup and
-  close-on-exec flags preserved by `fork`. There are still no signals, job
+  pipe descriptions only. `poll` returns entries count/0/-1 with 8-byte
+  `PollFd` records; it does not support `select`, `pselect`, `ppoll`, `epoll`,
+  signal masks or per-descriptor readiness callbacks. `fork`/`exec` keep
+  deep-copied whole-window address spaces, preserved PID/parent across `exec`,
+  close-on-exec cleanup and close-on-exec flags preserved by `fork`. There are
+  still no signals, job
   control, shared memory, threads, sockets, fd passing, `dup3`, `close_range`,
   open-time `O_NONBLOCK`, `F_DUPFD`, locking or other `F_SETFL` flags, mutable
   environments or `setuid`/`setgid`. A `fork` copies the complete 2 MiB user
@@ -1065,14 +1184,14 @@ Additional measured results from the fresh Phase 20 logs:
   devices, IDE IRQ path, Secure Boot or USB testing. Legacy QEMU does not
   expose an NX-capable CPU or a PS/2 auxiliary mouse, so its NX probe is
   skipped and `Mouse : not detected` while its decoder is tested synthetically.
-  QEMU's `isa-debug-exit` device is the shutdown mechanism (exit code 33). See
-  `docs/phase16-report.md`, `docs/phase17-report.md`, `docs/phase18-report.md`,
-  This Phase 20 work does not validate real hardware or alter the earlier
+  QEMU's `isa-debug-exit` device is the shutdown mechanism (exit code 33).
+  This Phase 21 work does not validate real hardware or alter the earlier
   reports. See `docs/phase16-report.md`, `docs/phase17-report.md`,
-  `docs/phase18-report.md`, `docs/phase19-report.md`, `docs/phase20-report.md`
-  and earlier reports for consolidated limitation lists.
+  `docs/phase18-report.md`, `docs/phase19-report.md`, `docs/phase20-report.md`,
+  `docs/phase21-report.md` and earlier reports for consolidated limitation
+  lists.
 
-## Recommended next task: Phase 21
+## Recommended next task: Phase 22
 
 1. **Storage hardening:** support secondary ATA channel/LBA48 geometry or
    AHCI, multiple disks and partitions, a small persistent filesystem or
@@ -1085,9 +1204,9 @@ Additional measured results from the fresh Phase 20 logs:
    table, copy-on-write `fork` and stress tests for many children, orphan
    reaping and descriptor reuse (including `dup2`/`fcntl` inheritance races).
 3. **Pipe and I/O expansion:** larger/dynamic pipe rings, blocking writes that
-   retry until the full user buffer is transferred, `poll`/`select`/`epoll`
-   readiness, `pipe2`, named FIFOs, open-time `O_NONBLOCK` and
-   `splice`/`tee`/`vmsplice`.
+   retry until the full user buffer is transferred, `select`/`epoll`,
+   `pipe2`, named FIFOs, open-time `O_NONBLOCK` and `splice`/`tee`/`vmsplice`,
+   plus poll wake stress with many waiters and finer timeout accounting.
 4. **Synchronization and GUI:** condition variables/semaphores, sorted wait
    deadlines and multi-task contention stress, plus overlapping/draggable
    windows with back buffers, damage rectangles, widgets and a terminal surface

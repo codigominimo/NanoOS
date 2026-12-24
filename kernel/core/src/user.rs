@@ -59,6 +59,7 @@
 //! | 43 | `fork`     | -                                 | child tagged PID in parent, 0 in child, or -1 |
 //! | 44 | `exec`     | packed path/args pointer, length, legacy arg | never returns on success, -1 on failure |
 //! | 45 | `pipe`     | flags (`CLOEXEC` 1, `NONBLOCK` 2), out pointer, 0 | 0 and two u32 fds written, or -1 |
+//! | 46 | `poll`     | `pollfd` array pointer, count (0..16), timeout ms | ready entries, 0 on timeout, or -1 |
 //!
 //! Every user process starts with an argument and environment vector on its
 //! stack: the initial stack pointer points at an `argc` word followed by
@@ -69,7 +70,7 @@
 //! arguments) terminated by an empty string (a trailing double NUL) and
 //! appends them to `argv[0]` (at most seven extra arguments, 64 bytes each,
 //! block at most 512 bytes).  The environment is the fixed default list
-//! `OS=Nano OS`, `VERSION=0.20.0`, `PATH=/bin` and `ARCH=x86-64`/`i686`.
+//! `OS=Nano OS`, `VERSION=0.21.0`, `PATH=/bin` and `ARCH=x86-64`/`i686`.
 //!
 //! `open` flags are `O_RDONLY` (0), `O_WRONLY` (1), `O_RDWR` (2), `O_CREAT`
 //! (4), `O_TRUNC` (8) and `O_APPEND` (16).  Initrd entries accept only plain
@@ -133,6 +134,16 @@
 //! nonblocking behavior (`F_GETFL` reports it); partial reads and writes follow
 //! the free ring capacity.  Pipe descriptions inherit through `fork`, `spawn`
 //! and `exec` using the shared-description rules, and task exit releases them.
+//!
+//! Phase 21 adds descriptor readiness multiplexing through `SYS_POLL`: up to
+//! sixteen 8-byte `pollfd` records (`fd: i32`, `events: i16`, `revents: i16`)
+//! report `POLLIN`/`POLLOUT` readiness for regular files, pipe read/write ends
+//! (`POLLHUP` at end-of-file after the last writer closes, `POLLERR` when the
+//! last reader closes) and console write descriptors 1/2, plus `POLLNVAL` for
+//! invalid descriptors.  A zero timeout probes immediately, a positive timeout
+//! sleeps on a shared poll wait queue until readiness or the millisecond
+//! deadline, and a negative timeout waits indefinitely; pipe data/space changes
+//! and end releases wake waiting pollers.
 //!
 //! PIDs pack the slot index in the low byte and a per-slot generation in the
 //! upper bits, so a stale PID from a recycled slot is rejected.  Finished user
@@ -205,6 +216,7 @@ pub const SYS_FCNTL: u64 = 42;
 pub const SYS_FORK: u64 = 43;
 pub const SYS_EXEC: u64 = 44;
 pub const SYS_PIPE: u64 = 45;
+pub const SYS_POLL: u64 = 46;
 
 const MAX_WRITE: u64 = 4096;
 const MAX_PATH: u64 = 256;
@@ -222,7 +234,7 @@ const MAX_ARG_LEN: usize = 64;
 const STARTUP_STACK_MARGIN: u64 = 1024;
 
 const ENV_OS: &[u8] = b"OS=Nano OS";
-const ENV_VERSION: &[u8] = b"VERSION=0.20.0";
+const ENV_VERSION: &[u8] = b"VERSION=0.21.0";
 const ENV_PATH: &[u8] = b"PATH=/bin";
 #[cfg(target_arch = "x86_64")]
 const ENV_ARCH: &[u8] = b"ARCH=x86-64";
@@ -277,6 +289,13 @@ const KIND_TMPFS: u8 = 2;
 const KIND_PIPE: u8 = 3;
 const MAX_PIPES: usize = 8;
 const PIPE_BUFFER_SIZE: usize = 1024;
+/// `SYS_POLL` readiness flags (Linux values) and record limit.
+const POLLIN: u16 = 0x0001;
+const POLLOUT: u16 = 0x0004;
+const POLLERR: u16 = 0x0008;
+const POLLHUP: u16 = 0x0010;
+const POLLNVAL: u16 = 0x0020;
+const MAX_POLL_FDS: usize = 16;
 
 const PROGRAM_USER: u64 = 0;
 const PROGRAM_HELPER: u64 = 1;
@@ -399,6 +418,7 @@ impl Pipe {
 static mut PIPES: [Pipe; MAX_PIPES] = [Pipe::EMPTY; MAX_PIPES];
 static PIPE_READ_WAIT: [WaitQueue; MAX_PIPES] = [const { WaitQueue::new() }; MAX_PIPES];
 static PIPE_WRITE_WAIT: [WaitQueue; MAX_PIPES] = [const { WaitQueue::new() }; MAX_PIPES];
+static POLL_WAIT: WaitQueue = WaitQueue::new();
 
 fn pipes() -> &'static mut [Pipe; MAX_PIPES] {
     unsafe { &mut *core::ptr::addr_of_mut!(PIPES) }
@@ -477,6 +497,7 @@ fn pipe_read(desc_index: usize, destination: u64, length: usize) -> i64 {
             pipe.head = ((head + count) % PIPE_BUFFER_SIZE) as u16;
             pipe.len -= count as u16;
             PIPE_WRITE_WAIT[pipe_index].wake_all();
+            POLL_WAIT.wake_all();
             PIPE_READ_BYTES.fetch_add(count as u32, Ordering::Relaxed);
             if restore {
                 interrupts::enable();
@@ -558,6 +579,7 @@ fn pipe_write(desc_index: usize, bytes: &[u8]) -> i64 {
             pipe.tail = ((tail + count) % PIPE_BUFFER_SIZE) as u16;
             pipe.len += count as u16;
             PIPE_READ_WAIT[pipe_index].wake_all();
+            POLL_WAIT.wake_all();
             PIPE_WRITE_BYTES.fetch_add(count as u32, Ordering::Relaxed);
             if restore {
                 interrupts::enable();
@@ -576,6 +598,150 @@ fn pipe_write(desc_index: usize, bytes: &[u8]) -> i64 {
         });
         if blocked {
             PIPE_BLOCKED_WRITES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Compute `revents` for one `SYS_POLL` entry.  `POLLERR`/`POLLHUP`/`POLLNVAL`
+/// are always reported, while `POLLIN`/`POLLOUT` require a matching request.
+fn poll_entry_revents(fd: i32, events: u16) -> u16 {
+    if fd < 0 {
+        return 0;
+    }
+    if fd == 1 || fd == 2 {
+        return if events & POLLOUT != 0 { POLLOUT } else { 0 };
+    }
+    let Some((_slot, _fd_index, desc_index)) = current_fd(fd as u64) else {
+        return POLLNVAL;
+    };
+    let entry = descriptions()[desc_index];
+    let mut revents = 0u16;
+    match entry.kind {
+        KIND_INITRD | KIND_TMPFS => {
+            if entry.readable() && events & POLLIN != 0 {
+                revents |= POLLIN;
+            }
+            if entry.writable() && events & POLLOUT != 0 {
+                revents |= POLLOUT;
+            }
+        }
+        KIND_PIPE => {
+            let pipe_index = entry.index as usize;
+            if pipe_index >= MAX_PIPES || !pipes()[pipe_index].used {
+                return POLLNVAL;
+            }
+            let pipe = &pipes()[pipe_index];
+            match (entry.flags & O_ACCMODE as u8) as u64 {
+                O_RDONLY => {
+                    if events & POLLIN != 0 && (pipe.len != 0 || pipe.writers == 0) {
+                        revents |= POLLIN;
+                    }
+                    if pipe.writers == 0 {
+                        revents |= POLLHUP;
+                    }
+                }
+                O_WRONLY => {
+                    if events & POLLOUT != 0
+                        && pipe.readers != 0
+                        && (pipe.len as usize) < PIPE_BUFFER_SIZE
+                    {
+                        revents |= POLLOUT;
+                    }
+                    if pipe.readers == 0 {
+                        revents |= POLLERR;
+                    }
+                }
+                _ => return POLLNVAL,
+            }
+        }
+        _ => return POLLNVAL,
+    }
+    revents
+}
+
+/// Scan `count` 8-byte `pollfd` records at `pointer`, optionally writing the
+/// computed `revents` fields.  Returns `(ready_entries, nval_entries)`.
+/// Callers must have validated the buffer and hold interrupts disabled.
+fn poll_evaluate(pointer: u64, count: usize, commit: bool) -> (u32, u32) {
+    let mut ready = 0u32;
+    let mut nval = 0u32;
+    let mut index = 0usize;
+    while index < count {
+        let base = pointer + (index as u64) * 8;
+        let fd = unsafe { core::ptr::read_unaligned(base as *const i32) };
+        let events = unsafe { core::ptr::read_unaligned((base + 4) as *const u16) };
+        let revents = poll_entry_revents(fd, events);
+        if commit {
+            unsafe {
+                core::ptr::write_unaligned((base + 6) as *mut u16, revents);
+            }
+        }
+        if revents != 0 {
+            ready += 1;
+            if revents & POLLNVAL != 0 {
+                nval += 1;
+            }
+        }
+        index += 1;
+    }
+    (ready, nval)
+}
+
+/// Convert a millisecond timeout to timer ticks (10 ms each), rounding up.
+/// Negative timeouts return `None` (wait indefinitely).
+fn poll_timeout_ticks(timeout_ms: i64) -> Option<u32> {
+    if timeout_ms < 0 {
+        return None;
+    }
+    let ticks = (timeout_ms as u64).saturating_add(9) / 10;
+    Some(ticks.min(1_000_000) as u32)
+}
+
+/// `SYS_POLL` wait loop: probe immediately, otherwise sleep on the shared poll
+/// queue until one of the entries becomes ready or the timeout expires.
+fn poll_wait_impl(pointer: u64, count: usize, timeout_ms: i64) -> i64 {
+    let timeout = poll_timeout_ticks(timeout_ms);
+    let start = interrupts::ticks();
+    let deadline = match timeout {
+        None => u32::MAX,
+        Some(ticks) => start.wrapping_add(ticks),
+    };
+    let mut blocked = false;
+    loop {
+        let restore = interrupts::enabled();
+        interrupts::disable();
+        let (ready, nval) = poll_evaluate(pointer, count, true);
+        if restore {
+            interrupts::enable();
+        }
+        if ready > 0 {
+            POLL_READY_FDS.fetch_add(ready, Ordering::Relaxed);
+            POLL_NVAL.fetch_add(nval, Ordering::Relaxed);
+            if blocked {
+                POLL_BLOCKED.fetch_add(1, Ordering::Relaxed);
+            }
+            return ready as i64;
+        }
+        if let Some(ticks) = timeout {
+            if ticks == 0
+                || interrupts::ticks().wrapping_sub(start) >= ticks
+            {
+                POLL_NVAL.fetch_add(nval, Ordering::Relaxed);
+                if ticks != 0 {
+                    POLL_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                }
+                if blocked {
+                    POLL_BLOCKED.fetch_add(1, Ordering::Relaxed);
+                }
+                return 0;
+            }
+        }
+        let slept = task::wait_on(&POLL_WAIT, deadline, || {
+            let (ready, _) = poll_evaluate(pointer, count, false);
+            ready > 0
+        });
+        if slept {
+            blocked = true;
         }
     }
 }
@@ -635,23 +801,30 @@ fn pipe_end_release(index: usize, flags: u8) {
     if !p.used {
         return;
     }
+    let mut changed = false;
     match (flags & O_ACCMODE as u8) as u64 {
         O_RDONLY => {
             p.readers = p.readers.saturating_sub(1);
             if p.readers == 0 {
                 PIPE_WRITE_WAIT[index].wake_all();
+                changed = true;
             }
         }
         O_WRONLY => {
             p.writers = p.writers.saturating_sub(1);
             if p.writers == 0 {
                 PIPE_READ_WAIT[index].wake_all();
+                changed = true;
             }
         }
         _ => {}
     }
     if p.readers == 0 && p.writers == 0 {
         *p = Pipe::EMPTY;
+        changed = true;
+    }
+    if changed {
+        POLL_WAIT.wake_all();
     }
 }
 
@@ -811,6 +984,11 @@ static PIPE_BLOCKED_WRITES: AtomicU32 = AtomicU32::new(0);
 static PIPE_EOF_READS: AtomicU32 = AtomicU32::new(0);
 static PIPE_BROKEN_WRITES: AtomicU32 = AtomicU32::new(0);
 static PIPE_WOULD_BLOCK: AtomicU32 = AtomicU32::new(0);
+static POLL_CALLS: AtomicU32 = AtomicU32::new(0);
+static POLL_BLOCKED: AtomicU32 = AtomicU32::new(0);
+static POLL_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+static POLL_READY_FDS: AtomicU32 = AtomicU32::new(0);
+static POLL_NVAL: AtomicU32 = AtomicU32::new(0);
 
 /// Counters exposed to the `user` command and the self-test.
 #[derive(Clone, Copy)]
@@ -892,6 +1070,11 @@ pub struct Stats {
     pub pipe_eof_reads: u32,
     pub pipe_broken_writes: u32,
     pub pipe_would_block: u32,
+    pub poll_calls: u32,
+    pub poll_blocked: u32,
+    pub poll_timeouts: u32,
+    pub poll_ready_fds: u32,
+    pub poll_nval: u32,
 }
 
 pub fn stats() -> Stats {
@@ -974,6 +1157,11 @@ pub fn stats() -> Stats {
         pipe_eof_reads: PIPE_EOF_READS.load(Ordering::Relaxed),
         pipe_broken_writes: PIPE_BROKEN_WRITES.load(Ordering::Relaxed),
         pipe_would_block: PIPE_WOULD_BLOCK.load(Ordering::Relaxed),
+        poll_calls: POLL_CALLS.load(Ordering::Relaxed),
+        poll_blocked: POLL_BLOCKED.load(Ordering::Relaxed),
+        poll_timeouts: POLL_TIMEOUTS.load(Ordering::Relaxed),
+        poll_ready_fds: POLL_READY_FDS.load(Ordering::Relaxed),
+        poll_nval: POLL_NVAL.load(Ordering::Relaxed),
     }
 }
 
@@ -1134,6 +1322,14 @@ pub fn print_status() {
         descriptor_totals.pipe_eof_reads,
         descriptor_totals.pipe_broken_writes,
         descriptor_totals.pipe_would_block
+    );
+    println!(
+        "  User poll   : {} poll, {} blocked, {} timed out, {} ready fds, {} nval; POLLIN/POLLOUT on files and pipes",
+        descriptor_totals.poll_calls,
+        descriptor_totals.poll_blocked,
+        descriptor_totals.poll_timeouts,
+        descriptor_totals.poll_ready_fds,
+        descriptor_totals.poll_nval
     );
     let faults = task::fault_stats();
     println!(
@@ -3045,6 +3241,15 @@ pub fn syscall(
             }
             0
         }
+        SYS_POLL => {
+            POLL_CALLS.fetch_add(1, Ordering::Relaxed);
+            if b > MAX_POLL_FDS as u64 || (b != 0 && !user_writable(a, b * 8)) {
+                INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+                return -1;
+            }
+            let timeout_ms = c as u32 as i32;
+            poll_wait_impl(a, b as usize, timeout_ms as i64)
+        }
         _ => {
             INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
             -1
@@ -3059,7 +3264,7 @@ pub fn run_selftest() -> bool {
     let slot = match spawn_program("user-test") {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [12/23] user mode           : FAIL ({})", error);
+            println!("  [12/24] user mode           : FAIL ({})", error);
             return false;
         }
     };
@@ -3145,7 +3350,7 @@ pub fn run_selftest() -> bool {
     let passed = main_passed && orphan;
 
     println!(
-        "  [12/23] user mode           : {} (ring 3 ELF, int 0x80, exit {}, {} writes, {} syscalls, {} rejected, helper+child wait {}, wait_status {}, slept {} ticks, clock {}, named spawn {}, files {}/{}/{}, heap {} pages/{} released, orphan {})",
+        "  [12/24] user mode           : {} (ring 3 ELF, int 0x80, exit {}, {} writes, {} syscalls, {} rejected, helper+child wait {}, wait_status {}, slept {} ticks, clock {}, named spawn {}, files {}/{}/{}, heap {} pages/{} released, orphan {})",
         if passed { "PASS" } else { "FAIL" },
         status,
         writes,
@@ -3228,7 +3433,7 @@ pub fn run_fault_selftest() -> bool {
     ) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [15/23] user fault handling  : FAIL ({})", error);
+            println!("  [15/24] user fault handling  : FAIL ({})", error);
             return false;
         }
     };
@@ -3264,7 +3469,7 @@ pub fn run_fault_selftest() -> bool {
         && address_ok;
 
     println!(
-        "  [15/23] user fault handling  : {} (ring-3 #PF vector {}, error {:#x}, ip {:#x}, addr {:#x}, status {}, {}, {}, {})",
+        "  [15/24] user fault handling  : {} (ring-3 #PF vector {}, error {:#x}, ip {:#x}, addr {:#x}, status {}, {}, {}, {})",
         if passed { "PASS" } else { "FAIL" },
         faults.vector,
         faults.error,
@@ -3353,7 +3558,7 @@ pub fn run_protection_selftest() -> bool {
 
     let passed = rodata_ok && guard_ok && nx_ok;
     println!(
-        "  [16/23] user protections    : {} (rodata write {}, guard page {:#x} {}, NX data {})",
+        "  [16/24] user protections    : {} (rodata write {}, guard page {:#x} {}, NX data {})",
         if passed { "PASS" } else { "FAIL" },
         if rodata_ok { "blocked" } else { "error" },
         paging::USER_GUARD_PAGE,
@@ -3378,7 +3583,7 @@ pub fn run_filesystem_selftest() -> bool {
     let slot = match spawn_path("/bin/nano-cat", 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [17/23] initrd ramfs        : FAIL ({})", error);
+            println!("  [17/24] initrd ramfs        : FAIL ({})", error);
             return false;
         }
     };
@@ -3408,7 +3613,7 @@ pub fn run_filesystem_selftest() -> bool {
     let passed = catalog_ok && runtime_ok;
 
     println!(
-        "  [17/23] initrd ramfs        : {} ({} files, {} executables, lookup {}, named spawn exit {}, file open/read/close {}/{}/{}, heap {} pages, {})",
+        "  [17/24] initrd ramfs        : {} ({} files, {} executables, lookup {}, named spawn exit {}, file open/read/close {}/{}/{}, heap {} pages, {})",
         if passed { "PASS" } else { "FAIL" },
         ramfs::catalog().len(),
         ramfs::executable_count(),
@@ -3470,7 +3675,7 @@ pub fn run_tmpfs_selftest() -> bool {
         Ok(slot) => slot,
         Err(error) => {
             tmpfs::mount_reset_defaults();
-            println!("  [18/23] writable tmpfs     : FAIL ({})", error);
+            println!("  [18/24] writable tmpfs     : FAIL ({})", error);
             return false;
         }
     };
@@ -3577,7 +3782,7 @@ pub fn run_tmpfs_selftest() -> bool {
         && cleanup_ok;
 
     println!(
-        "  [18/23] writable tmpfs     : {} (create {}, mkdir {}, rmdir {}, rename {}, truncate {}, writes {}/{} B, seek {}, unlink {}, stat {}, chmod {}, chown {}, utimens {}, mount {}, mount_get {}, snapshot {}/{}/{}, heap released {} pages, overlay {}, exit cleanup {}, {})",
+        "  [18/24] writable tmpfs     : {} (create {}, mkdir {}, rmdir {}, rename {}, truncate {}, writes {}/{} B, seek {}, unlink {}, stat {}, chmod {}, chown {}, utimens {}, mount {}, mount_get {}, snapshot {}/{}/{}, heap released {} pages, overlay {}, exit cleanup {}, {})",
         if passed { "PASS" } else { "FAIL" },
         creates,
         mkdirs,
@@ -3616,7 +3821,7 @@ pub fn run_process_selftest() -> bool {
     let slot = match spawn_path_args("/bin/nano-cat", &extra, 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [19/23] process runtime    : FAIL ({})", error);
+            println!("  [19/24] process runtime    : FAIL ({})", error);
             return false;
         }
     };
@@ -3649,7 +3854,7 @@ pub fn run_process_selftest() -> bool {
         && invalid >= 6;
 
     println!(
-        "  [19/23] process runtime    : {} (argv/env stack, spawnv {}, last argc {}, allocator brk {}, {} pages mapped/{} released, {} rejected, {})",
+        "  [19/24] process runtime    : {} (argv/env stack, spawnv {}, last argc {}, allocator brk {}, {} pages mapped/{} released, {} rejected, {})",
         if passed { "PASS" } else { "FAIL" },
         spawnv,
         last_argc,
@@ -3673,7 +3878,7 @@ pub fn run_descriptor_selftest() -> bool {
     let slot = match spawn_path_args("/bin/nano-cat", &[b"fds"], 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [21/23] shared descriptors  : FAIL ({})", error);
+            println!("  [21/24] shared descriptors  : FAIL ({})", error);
             return false;
         }
     };
@@ -3718,7 +3923,7 @@ pub fn run_descriptor_selftest() -> bool {
         && tmpfs_clean;
 
     println!(
-        "  [21/23] shared descriptors  : {} (ring-3 probe exit {}, fds 3..10, {} dup, {} dup2, {} fcntl, {} inherited, {} close-on-spawn skipped, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
+        "  [21/24] shared descriptors  : {} (ring-3 probe exit {}, fds 3..10, {} dup, {} dup2, {} fcntl, {} inherited, {} close-on-spawn skipped, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
         if passed { "PASS" } else { "FAIL" },
         status,
         dup_calls,
@@ -3746,7 +3951,7 @@ pub fn run_fork_exec_selftest() -> bool {
     let slot = match spawn_path_args("/bin/nano-cat", &[b"forkexec"], 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [22/23] fork and exec        : FAIL ({})", error);
+            println!("  [22/24] fork and exec        : FAIL ({})", error);
             return false;
         }
     };
@@ -3783,7 +3988,7 @@ pub fn run_fork_exec_selftest() -> bool {
         && tmpfs_clean;
 
     println!(
-        "  [22/23] fork and exec        : {} (ring-3 probe exit {}, {} fork, {} exec, {} failed exec rolled back, {} fds inherited by fork, {} cloexec closed on exec, descriptors {}/{} active, tmpfs {}, {})",
+        "  [22/24] fork and exec        : {} (ring-3 probe exit {}, {} fork, {} exec, {} failed exec rolled back, {} fds inherited by fork, {} cloexec closed on exec, descriptors {}/{} active, tmpfs {}, {})",
         if passed { "PASS" } else { "FAIL" },
         status,
         fork_calls,
@@ -3811,7 +4016,7 @@ pub fn run_pipe_selftest() -> bool {
     let slot = match spawn_path_args("/bin/nano-cat", &[b"pipes"], 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [23/23] anonymous pipes    : FAIL ({})", error);
+            println!("  [23/24] anonymous pipes    : FAIL ({})", error);
             return false;
         }
     };
@@ -3869,7 +4074,7 @@ pub fn run_pipe_selftest() -> bool {
         && tmpfs_clean;
 
     println!(
-        "  [23/23] anonymous pipes    : {} (ring-3 probe exit {}, {} pipe, {} read/{} write calls, {} B read/{} B written, {} blocked reads, {} blocked writes, {} EOF reads, {} broken writes, {} would-block, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
+        "  [23/24] anonymous pipes    : {} (ring-3 probe exit {}, {} pipe, {} read/{} write calls, {} B read/{} B written, {} blocked reads, {} blocked writes, {} EOF reads, {} broken writes, {} would-block, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
         if passed { "PASS" } else { "FAIL" },
         status,
         pipe_calls,
@@ -3882,6 +4087,78 @@ pub fn run_pipe_selftest() -> bool {
         eof_reads,
         broken_writes,
         would_block,
+        MAX_PIPES,
+        fds_after.active_fds,
+        fds_after.active_descriptions,
+        peak,
+        MAX_DESCRIPTIONS,
+        if tmpfs_clean { "empty" } else { "not empty" },
+        if reclaimed { "reaped" } else { "not reclaimed" }
+    );
+    passed
+}
+
+/// Self-test 24: descriptor readiness multiplexing with `SYS_POLL`.  Runs
+/// `/bin/nano-cat poll` in ring 3, which exercises immediate pipe read/write
+/// readiness and full-ring transitions, blocking waits woken by forked writers
+/// and readers, timeouts, EOF/HUP and broken-pipe ERR reporting, mixed
+/// pipe/file arrays with negative and invalid descriptors, and cleanup.
+pub fn run_poll_selftest() -> bool {
+    let before = stats();
+    let fds_before = descriptor_state();
+    let slot = match spawn_path_args("/bin/nano-cat", &[b"poll"], 0, false, 0) {
+        Ok(slot) => slot,
+        Err(error) => {
+            println!("  [24/24] poll readiness      : FAIL ({})", error);
+            return false;
+        }
+    };
+    let joined = task::join(slot, 3000);
+    let info = task::info(slot);
+    let finished = info.map_or(false, |task| task.state == task::State::Finished);
+    let status = task::exit_code(slot);
+    let reclaimed = task::reap(slot);
+
+    let after = stats();
+    let fds_after = descriptor_state();
+    let poll_calls = after.poll_calls.wrapping_sub(before.poll_calls);
+    let poll_blocked = after.poll_blocked.wrapping_sub(before.poll_blocked);
+    let poll_timeouts = after.poll_timeouts.wrapping_sub(before.poll_timeouts);
+    let poll_ready_fds = after.poll_ready_fds.wrapping_sub(before.poll_ready_fds);
+    let poll_nval = after.poll_nval.wrapping_sub(before.poll_nval);
+    let tmpfs_clean = crate::tmpfs::count() == 0
+        && crate::tmpfs::total_bytes() == 0
+        && crate::tmpfs::unlinked_count() == 0
+        && crate::tmpfs::validate();
+    let peak = if fds_after.peak_descriptions > fds_before.peak_descriptions {
+        fds_after.peak_descriptions
+    } else {
+        fds_before.peak_descriptions
+    };
+    let passed = joined
+        && finished
+        && reclaimed
+        && status == 12
+        && poll_calls == 15
+        && poll_blocked >= 3
+        && poll_timeouts == 1
+        && poll_ready_fds == 14
+        && poll_nval == 2
+        && active_pipe_count() == 0
+        && fds_after.active_fds == 0
+        && fds_after.active_descriptions == 0
+        && peak >= 8
+        && tmpfs_clean;
+
+    println!(
+        "  [24/24] poll readiness      : {} (ring-3 probe exit {}, {} poll, {} blocked, {} timeout, {} ready fds, {} nval, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
+        if passed { "PASS" } else { "FAIL" },
+        status,
+        poll_calls,
+        poll_blocked,
+        poll_timeouts,
+        poll_ready_fds,
+        poll_nval,
         MAX_PIPES,
         fds_after.active_fds,
         fds_after.active_descriptions,
@@ -4110,7 +4387,7 @@ pub fn run_store_selftest() -> bool {
     if disk_present {
         let store_stats = crate::store::status();
         println!(
-            "  [20/23] persistent store     : {} (CRC32 {:#010x}, ATA {} sectors, slots {}, snapshots {}/{} B, verify ok, restore a/b ok, corrupt payload rejected, backup recovered, ring-3 probe exit {}, save {} load {} verify {} delete {} status {}, format denied, store {} save/{} load, tmpfs {})",
+            "  [20/24] persistent store     : {} (CRC32 {:#010x}, ATA {} sectors, slots {}, snapshots {}/{} B, verify ok, restore a/b ok, corrupt payload rejected, backup recovered, ring-3 probe exit {}, save {} load {} verify {} delete {} status {}, format denied, store {} save/{} load, tmpfs {})",
             if passed { "PASS" } else { "FAIL" },
             crc_vector,
             disk_sectors,
@@ -4129,7 +4406,7 @@ pub fn run_store_selftest() -> bool {
         );
     } else {
         println!(
-            "  [20/23] persistent store     : {} (CRC32 {:#010x}, no ATA disk: kernel ops skipped, ring-3 probe exit {}, save {} load {} verify {} delete {} status {}, format denied, tmpfs {})",
+            "  [20/24] persistent store     : {} (CRC32 {:#010x}, no ATA disk: kernel ops skipped, ring-3 probe exit {}, save {} load {} verify {} delete {} status {}, format denied, tmpfs {})",
             if passed { "PASS" } else { "FAIL" },
             crc_vector,
             probe_status,

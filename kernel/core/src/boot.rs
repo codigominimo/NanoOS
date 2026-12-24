@@ -7,7 +7,7 @@ pub fn print_banner(edition: &str, architecture: &str) {
     println!("============================================================");
     println!("  Nano OS {}", VERSION);
     println!("  {} / {}", edition, architecture);
-    println!("  Phase 20 - anonymous pipes with blocking/nonblocking byte rings, EOF and broken-pipe wakeups");
+    println!("  Phase 21 - poll readiness multiplexing for files and pipes with blocking wakeups, timeouts, EOF/HUP and broken-pipe errors");
     println!("============================================================");
     println!();
 }

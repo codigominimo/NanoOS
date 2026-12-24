@@ -304,9 +304,9 @@ pub fn run(hooks: &Hooks) -> ! {
             }
             "selftest" => {
                 if (hooks.selftest)() {
-                    println!("PHASE20 SELFTEST PASS");
+                    println!("PHASE21 SELFTEST PASS");
                 } else {
-                    println!("PHASE20 SELFTEST FAIL");
+                    println!("PHASE21 SELFTEST FAIL");
                 }
             }
             "exit" | "quit" | "halt" => {
@@ -345,7 +345,7 @@ fn print_help() {
     println!("  sleep [n] block this task for n ticks (default 5)");
     println!("  yield     give the CPU to another task for one tick");
     println!("  alloc [n] allocate, report and free n frames (1..64)");
-    println!("  selftest  run timer, memory, wait/mutex, PID, input, display, user, protection, initrd, tmpfs mounts/policy/metadata, snapshot, process runtime, persistent disk store, shared descriptor, fork/exec and anonymous pipe checks");
+    println!("  selftest  run timer, memory, wait/mutex, PID, input, display, user, protection, initrd, tmpfs mounts/policy/metadata, snapshot, process runtime, persistent disk store, shared descriptor, fork/exec, anonymous pipe and poll readiness checks");
     println!("  exit      stop the kernel (QEMU exit code 33 when headless)");
 }
 
