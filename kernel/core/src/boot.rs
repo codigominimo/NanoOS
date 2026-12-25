@@ -7,7 +7,7 @@ pub fn print_banner(edition: &str, architecture: &str) {
     println!("============================================================");
     println!("  Nano OS {}", VERSION);
     println!("  {} / {}", edition, architecture);
-    println!("  Phase 29 - signed local packages");
+    println!("  Phase 30 - A/B updates of an installed disk");
     println!("============================================================");
     println!();
 }

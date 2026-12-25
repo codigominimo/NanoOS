@@ -269,7 +269,7 @@ fn with_file<T>(
     if !crate::installer::installed() {
         return Err("no module file: not supplied by the boot loader and no installed disk");
     }
-    let first = layout::DATA_START + layout::MODULE_OFFSET;
+    let first = layout::DATA_START + crate::installer::booted_slot().module_offset();
     let mut header = [0; SECTOR];
     if !ata::read_sector(first, &mut header) {
         return Err("cannot read the module from disk");

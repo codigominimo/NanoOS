@@ -202,10 +202,10 @@ Tras reiniciar con el mismo disco, `store load primera` recupera los archivos.
 
 > `install disk erase` **borra el disco**. Usa una imagen de prueba.
 
-Crea un disco de 16 MiB (el mínimo ronda los 11 MiB):
+Crea un disco de 32 MiB (el mínimo son 20 MiB):
 
 ```powershell
-$disk = "$env:TEMP\nano-os-instalado.img"; $f = [IO.File]::Create($disk); $f.SetLength(16MB); $f.Close()
+$disk = "$env:TEMP\nano-os-instalado.img"; $f = [IO.File]::Create($disk); $f.SetLength(32MB); $f.Close()
 ```
 
 Arranca el instalador:
@@ -222,14 +222,22 @@ powershell -ExecutionPolicy Bypass -File scripts/run-qemu.ps1 -Edition modern -F
 ```
 
 El disco queda con una partición de arranque FAT16 y una de datos que contiene
-el almacén, la selección de módulos y el archivo del escritorio.
+el almacén, la selección de módulos, el archivo del escritorio y los paquetes.
+
+### Actualizar y volver atrás
+
+El disco tiene sitio para dos sistemas. Arrancando el instalador de una versión
+nueva, `install disk update` la escribe junto a la actual y la activa,
+**conservando los datos**. Si no convence, `install rollback` vuelve a la
+anterior (desde el propio sistema o desde el instalador) e `install status`
+muestra cuál está activa. La vuelta atrás es manual.
 
 ## Consola
 
 | Grupo | Órdenes |
 |---|---|
 | Sistema | `help`, `info`, `cpu`, `mem`, `frames`, `paging`, `heap`, `tasks`, `clock`, `uptime`, `ticks` |
-| Hardware y módulos | `hw`, `modules`, `module info\|install\|remove\|start\|stop NOMBRE`, `install disk erase` |
+| Hardware y módulos | `hw`, `modules`, `module info\|install\|remove\|start\|stop NOMBRE`, `install disk erase\|update`, `install status\|rollback` |
 | Entrada y pantalla | `display`, `keyboard`, `input`, `mouse`, `gui` |
 | Archivos | `ramfs`, `tmpfs [status\|write RUTA TEXTO\|read RUTA\|rm RUTA]`, `mounts`, `snapshot [status\|save\|restore\|discard]` |
 | Persistencia | `store [status\|list\|format\|save N\|load N\|verify N\|delete N]` |
@@ -294,8 +302,8 @@ lo necesario" desde fuera de la imagen.
 
 1. **Paquetes.** Instalarlos desde dentro del sistema, actualizarlos y aislar
    su código.
-2. **Actualizaciones atómicas y recuperación.** Poder volver a la versión
-   anterior si una actualización se interrumpe.
+2. **Recuperación automática.** Volver sola a la versión anterior si la nueva
+   no llega a arrancar.
 3. **Más hardware.** AHCI y virtio para disco y red.
 4. **Red y perfil `server`.** IPv4, UDP, TCP y un servidor HTTP fuera del
    kernel; TLS después.

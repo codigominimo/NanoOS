@@ -409,7 +409,7 @@ fn usable_disk_sectors() -> Option<u32> {
     }
     if layout::is_installed(&first) {
         BASE.store(layout::DATA_START, Ordering::Relaxed);
-        let fits = info.sectors >= u64::from(layout::MIN_DISK_SECTORS);
+        let fits = info.sectors > u64::from(layout::DATA_START + layout::CONFIG_OFFSET);
         return fits.then_some(layout::CONFIG_OFFSET);
     }
     BASE.store(0, Ordering::Relaxed);

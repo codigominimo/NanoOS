@@ -50,7 +50,7 @@ use core::panic::PanicInfo;
 
 /// Human readable Nano OS version.  Kept in one place so both kernels report
 /// exactly the same value.
-pub const VERSION: &str = "0.29.0";
+pub const VERSION: &str = "0.30.0";
 
 /// Stop the CPU forever.  Interrupts are disabled first so an interrupt cannot
 /// wake the halted core.  Any queued serial bytes are flushed synchronously

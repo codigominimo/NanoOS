@@ -50,7 +50,7 @@ pub fn add(disk: &str, path: &str) -> Result<(), String> {
     let mut image = OpenOptions::new().read(true).write(true).open(disk).map_err(io)?;
     let mut table = [0; SECTOR];
     image.read_exact(&mut table).map_err(io)?;
-    if table != layout::mbr() {
+    if !layout::parse_table(&table).is_some_and(|table| table.has_package_slots()) {
         return Err(format!("'{}' is not an installed disk with package slots", disk));
     }
     let size = layout::PACKAGE_SECTORS as usize * SECTOR;

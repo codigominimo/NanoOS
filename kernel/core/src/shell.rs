@@ -313,9 +313,9 @@ pub fn run(hooks: &Hooks) -> ! {
             }
             "selftest" => {
                 if (hooks.selftest)() {
-                    println!("PHASE29 SELFTEST PASS");
+                    println!("PHASE30 SELFTEST PASS");
                 } else {
-                    println!("PHASE29 SELFTEST FAIL");
+                    println!("PHASE30 SELFTEST FAIL");
                 }
             }
             "exit" | "quit" | "halt" => {
@@ -335,7 +335,7 @@ fn print_help() {
     println!("  hw        detected PCI and platform devices and their drivers");
     println!("  modules   module catalog with installed and active state");
     println!("  module    'module info|install|remove|start|stop NAME'");
-    println!("  install   'install disk erase' from the installer medium");
+    println!("  install   'install disk erase|update' from the installer medium, 'install status|rollback'");
     println!("  mem       physical memory map totals");
     println!("  frames    frame allocator statistics");
     println!("  paging    page-table mode and active address space");
