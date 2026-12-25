@@ -30,6 +30,7 @@ Los macromódulos del perfil se eligen en la línea de órdenes del kernel:
 | Manifiesto de módulo | `nmod 1` | `kernel/module/src/manifest.rs` |
 | ABI de módulos cargables | 1 (tablas `repr(C)`) | `kernel/module/src/abi.rs` |
 | Archivo de módulo | `NKO2`, firmado con Ed25519 | `kernel/module/src/image.rs` |
+| Paquete local | `NPK1`, firmado; solo módulos `tool.*` | `kernel/module/src/package.rs` |
 | Disco instalado | MBR + ESP + datos; selección `NANOCFG1`; módulo en el sector 2600 de datos | `kernel/module/src/layout.rs` |
 | Capacidades | `interfaz@versión` (`block@1`, `input@1`) | manifiestos |
 | Módulos | `nombre>=x.y.z`, compatible dentro de la misma versión mayor | manifiestos |
@@ -78,7 +79,7 @@ poll/epoll/select) tienen su informe en `docs/`.
 | 26 (hecha, solo UEFI) | Instalador mínimo: particiones, copiar Base+Core a disco, persistir la selección de módulos | Arrancar desde disco sin la ISO y conservar la selección |
 | 27 (hecha, solo x86-64) | Cargador de módulos con ABI versionada; escritorio fuera del kernel | El módulo se carga desde ISO y disco; uno dañado se rechaza |
 | 28 (hecha) | Módulos firmados con Ed25519 | Un módulo alterado o sin firma válida se rechaza |
-| Siguiente | Paquetes locales | Instalar desde un paquete firmado un módulo ausente |
+| 29 (hecha) | Paquetes locales firmados | Un módulo ausente de la imagen se instala y se ejecuta; alterado se rechaza |
 | Después | Actualización atómica y recuperación | Cortar la actualización y arrancar la versión anterior |
 | 29 | AHCI y virtio (bloque y red) | Persistencia en q35 sin IDE |
 | 30 | Red (IPv4, UDP, TCP) y macromódulo `server` con HTTP fuera del kernel | Petición HTTP desde el host; TLS en una fase posterior |

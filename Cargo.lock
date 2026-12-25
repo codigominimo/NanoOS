@@ -4,43 +4,47 @@ version = 4
 
 [[package]]
 name = "nano-core"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "nano-module",
 ]
 
 [[package]]
 name = "nano-desktop"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "nano-module",
 ]
 
 [[package]]
 name = "nano-image-builder"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "nano-module",
 ]
 
 [[package]]
 name = "nano-kernel-legacy"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "nano-core",
 ]
 
 [[package]]
 name = "nano-kernel-modern"
-version = "0.28.0"
+version = "0.29.0"
 dependencies = [
  "nano-core",
 ]
 
 [[package]]
 name = "nano-module"
-version = "0.28.0"
+version = "0.29.0"
+
+[[package]]
+name = "nano-tool-crc32"
+version = "0.29.0"
 
 [[package]]
 name = "nano-user"
-version = "0.28.0"
+version = "0.29.0"

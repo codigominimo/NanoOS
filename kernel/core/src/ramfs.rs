@@ -33,8 +33,8 @@ static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nano-user.elf
 static HELPER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nano-helper.elf"));
 static CAT_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nano-cat.elf"));
 
-static MOTD: &[u8] = b"Nano OS 0.28.0 initrd (ramfs): 5 files, 3 executables\n";
-static VERSION_FILE: &[u8] = b"0.28.0\n";
+static MOTD: &[u8] = b"Nano OS 0.29.0 initrd (ramfs): 5 files, 3 executables\n";
+static VERSION_FILE: &[u8] = b"0.29.0\n";
 
 static FILES: [File; 5] = [
     File {
@@ -108,8 +108,8 @@ pub fn validate() -> bool {
         || lookup("/bin/nano-helper").map_or(true, |file| !file.executable || file.data.is_empty())
         || lookup("/bin/nano-cat").map_or(true, |file| !file.executable || file.data.is_empty())
         || lookup("/etc/motd")
-            .map_or(true, |file| file.executable || !file.data.starts_with(b"Nano OS 0.28.0"))
-        || lookup("/etc/version").map_or(true, |file| file.executable || file.data != b"0.28.0\n")
+            .map_or(true, |file| file.executable || !file.data.starts_with(b"Nano OS 0.29.0"))
+        || lookup("/etc/version").map_or(true, |file| file.executable || file.data != b"0.29.0\n")
         || lookup("/bin/missing").is_some()
         || lookup("/etc").is_some()
     {

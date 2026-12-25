@@ -189,6 +189,24 @@ impl<'a> Registry<'a> {
         })
     }
 
+    /// Grow the catalog, as local packages do once their disk can be read.
+    /// `catalog` must start with the current one; state is kept.
+    pub fn extend(&mut self, catalog: &'a [&'a str]) -> Result<(), Error<'a>> {
+        if catalog.len() > MAX_MODULES || !catalog.starts_with(self.catalog) {
+            return Err(Error::TooManyModules);
+        }
+        for (index, text) in catalog.iter().enumerate().skip(self.catalog.len()) {
+            let manifest = Manifest::parse(text).map_err(|_| Error::BadManifest(index))?;
+            for other in &catalog[..index] {
+                if Manifest::parse(other).is_ok_and(|other| other.name == manifest.name) {
+                    return Err(Error::Duplicate(manifest.name));
+                }
+            }
+        }
+        self.catalog = catalog;
+        Ok(())
+    }
+
     pub fn len(&self) -> usize {
         self.catalog.len()
     }
@@ -649,6 +667,23 @@ mod tests {
 
     use super::*;
     use std::vec::Vec;
+
+    #[test]
+    fn a_catalog_only_grows_with_new_valid_names() {
+        const A: &str = "nmod 1\nname a\nversion 1.0.0\nkind service\narch x\n";
+        const B: &str = "nmod 1\nname b\nversion 1.0.0\nkind service\narch x\n";
+        let environment = Environment {
+            arch: "x",
+            devices: &[],
+            platform: &[],
+        };
+        let mut registry = Registry::new(&[A], environment).unwrap();
+        assert!(registry.extend(&[B]).is_err());
+        assert_eq!(registry.extend(&[A, A]), Err(Error::Duplicate("a")));
+        assert_eq!(registry.extend(&[A, "junk"]), Err(Error::BadManifest(1)));
+        registry.extend(&[A, B]).unwrap();
+        assert_eq!(registry.find("b"), Some(1));
+    }
 
     macro_rules! module {
         ($name:literal, $kind:literal, $($line:literal),*) => {

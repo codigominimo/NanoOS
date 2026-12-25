@@ -138,6 +138,8 @@ pub fn run(hooks: &Hooks) -> ! {
             "modules" => crate::modules::print_modules(),
             "module" => crate::modules::command(words),
             "install" => crate::installer::command(words),
+            #[cfg(target_arch = "x86_64")]
+            "run" => crate::packages::run(words),
             "store" if !crate::modules::active("core.store") => {
                 println!("  Store       : module core.store is not active (see 'modules')");
             }
@@ -311,9 +313,9 @@ pub fn run(hooks: &Hooks) -> ! {
             }
             "selftest" => {
                 if (hooks.selftest)() {
-                    println!("PHASE28 SELFTEST PASS");
+                    println!("PHASE29 SELFTEST PASS");
                 } else {
-                    println!("PHASE28 SELFTEST FAIL");
+                    println!("PHASE29 SELFTEST FAIL");
                 }
             }
             "exit" | "quit" | "halt" => {

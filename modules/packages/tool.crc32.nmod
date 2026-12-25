@@ -1,0 +1,8 @@
+nmod 1
+name tool.crc32
+version 0.1.0
+kind service
+arch x86_64
+activation boot
+unload safe
+summary CRC-32 of a word, installed from a local package

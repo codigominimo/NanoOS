@@ -1,4 +1,4 @@
-# Phase 28 acceptance test (all Phase 27 cases plus module signatures).
+# Phase 29 acceptance test (all Phase 28 cases plus local packages).
 #
 # Builds both kernels, the three embedded ring-3 user programs (nano-user,
 # nano-helper and nano-cat) and both ISOs, boots each target/firmware
@@ -26,7 +26,7 @@ $script:failures = 0
 function New-TestDisk {
     param([string]$Tag, [int]$MiB = 2)
 
-    $path = Join-Path $env:TEMP ("nano-os-phase28-{0}-{1}.img" -f $Tag, [guid]::NewGuid().ToString('N').Substring(0, 6))
+    $path = Join-Path $env:TEMP ("nano-os-phase29-{0}-{1}.img" -f $Tag, [guid]::NewGuid().ToString('N').Substring(0, 6))
     $stream = [System.IO.File]::Create($path)
     try {
         $stream.SetLength($MiB * 1024 * 1024)
@@ -135,7 +135,7 @@ function Invoke-Case {
     Write-Host ""
     Write-Host "=== $Name ==="
 
-    $serial = Join-Path $env:TEMP "nano-os-phase28-$Edition-$Firmware-$([guid]::NewGuid().ToString('N').Substring(0,6)).txt"
+    $serial = Join-Path $env:TEMP "nano-os-phase29-$Edition-$Firmware-$([guid]::NewGuid().ToString('N').Substring(0,6)).txt"
     Remove-Item $serial -ErrorAction SilentlyContinue
 
     if (-not $Commands -or $Commands.Count -eq 0) {
@@ -220,8 +220,8 @@ try {
     $commands = @("selftest", "ramfs", "tmpfs", "store", "store list", "mounts", "snapshot", "display", "keyboard", "input", "mouse", "clock", "user", "uptime", "tasks", "yield", "sleep", "exit")
 
     $common = @(
-        "Nano OS 0.28.0",
-        "Phase 28 - signed loadable modules",
+        "Nano OS 0.29.0",
+        "Phase 29 - signed local packages",
         "GDT / TSS",
         "IDT",
         "PIC",
@@ -284,7 +284,7 @@ try {
         "addr 0x20200000",
         "user access, address ok",
         "11/27] serial console",
-        "PHASE28 SELFTEST PASS",
+        "PHASE29 SELFTEST PASS",
         "[cat] fds: shared descriptions, dup/dup2/fcntl, spawn inheritance, cloexec, 8-fd limit ok",
         "21/27] shared descriptors  : PASS (ring-3 probe exit 9, fds 3..10, 5 dup, 2 dup2, 16 fcntl, 3 inherited, 1 close-on-spawn skipped, descriptors 0/0 active, peak 8 of 64, tmpfs empty, reaped)",
         "[cat] startup: argc=2 argv=[/bin/nano-cat, forkexec]",
@@ -332,19 +332,19 @@ try {
         "Total: 3 mount(s), 8 slot(s); new nodes inherit owner/mode from the matching policy",
         "Total: 5 files, 3 executables",
         "/bin/nano-cat",
-        "user] /etc/motd: Nano OS 0.28.0 initrd",
+        "user] /etc/motd: Nano OS 0.29.0 initrd",
         "user] heap: grew 3 pages at",
         "user] spawn_path /bin/nano-helper: status=3 reaped",
-        "[cat] /etc/motd: Nano OS 0.28.0 initrd",
+        "[cat] /etc/motd: Nano OS 0.29.0 initrd",
         "[cat] tmpfs: dirs, rename, atomic replace, open-unlinked fds, 64 KiB growth ok",
         "[cat] policy: metadata, mounts, permissions, 64/256 limits, snapshot ok",
         "[cat] store: ATA PIO, CRC32 + structure, 2 named snapshots saved/verified/loaded, missing rejected, deletes ok, format denied",
         "[cat] heap: grew 3 pages at 0x20100000",
         "[cat] allocator: first-fit, coalesce, realloc, 64-block stress ok",
         "[cat] startup: argc=3 argv=[/bin/nano-cat, procs, alpha]",
-        "[cat] env: OS=Nano OS VERSION=0.28.0 PATH=/bin ARCH=",
+        "[cat] env: OS=Nano OS VERSION=0.29.0 PATH=/bin ARCH=",
         "[helper] argv: argc=4 /bin/nano-helper run one two",
-        "[helper] env: OS=Nano OS VERSION=0.28.0 PATH=/bin ARCH=",
+        "[helper] env: OS=Nano OS VERSION=0.29.0 PATH=/bin ARCH=",
         "[cat] spawnv: /bin/nano-helper argc=4 status=3 reaped",
         "17/27] initrd ramfs",
         "named spawn exit 5",
@@ -450,7 +450,7 @@ try {
 
     Invoke-Case -Name "Legacy / BIOS + selftest without ATA disk (safe no-disk path)" -Edition "legacy" -Firmware "bios" `
         -Commands @("selftest", "tmpfs", "store", "user", "exit") -Expected @(
-            "Nano OS 0.28.0",
+            "Nano OS 0.29.0",
             "Disk        : none detected on the primary IDE channel",
             "Store       : unavailable; tmpfs snapshots remain in-memory only",
             "[cat] store: no ATA disk, save/load/verify/delete rejected, format denied",
@@ -465,14 +465,14 @@ try {
             "[cat] select: bitmaps, masking, timeouts, blocking fork wakeups, EOF/ERR and epoll ET/ONESHOT modes ok",
             "[26/27] select & epoll modes : PASS",
             "[27/27] pipes, pselect aliases: PASS",
-            "PHASE28 SELFTEST PASS",
+            "PHASE29 SELFTEST PASS",
             "Snapshot    : none (0 bytes), 3 saved, 6 restored, 3 discarded",
             "User store  : no ATA disk (0), 0/8 slots, 2 save, 1 load, 1 verify, 1 delete, 1 status, 1 format denied (syscalls 34-39)"
         )
 
     Invoke-Case -Name "Legacy / BIOS + PS/2 keyboard (IRQ1 via PIC, no disk)" -Edition "legacy" -Firmware "bios" `
         -SendKeys "help`r" -Commands @("exit") -Expected @(
-            "Nano OS 0.28.0",
+            "Nano OS 0.29.0",
             "Disk        : none detected on the primary IDE channel",
             "Store       : unavailable; tmpfs snapshots remain in-memory only",
             "nano> help",
@@ -490,7 +490,7 @@ try {
 
     Invoke-Case -Name "Modern / BIOS + PS/2 keyboard (IRQ1 via IOAPIC, typed events)" -Edition "modern" -Firmware "bios" `
         -SendKeys "help`r" -Commands @("mouse", "exit") -Expected @(
-            "Nano OS 0.28.0",
+            "Nano OS 0.29.0",
             "Disk        : none detected on the primary IDE channel",
             "nano> help",
             "Commands:",
@@ -503,7 +503,7 @@ try {
 
     Invoke-Case -Name "Modern / BIOS + PS/2 mouse (IRQ12 via IOAPIC, pointer + click)" -Edition "modern" -Firmware "bios" `
         -MouseTest -Commands @("mouse", "exit") -Expected @(
-            "Nano OS 0.28.0",
+            "Nano OS 0.29.0",
             "Mouse       : present, streaming",
             "Routing     : PS/2 mouse IRQ12 -> vector 0x2C via IOAPIC",
             "Pointer     : dx 50 dy -20",
@@ -538,7 +538,7 @@ try {
             "module install core.store: ok",
             "module stop drv.ps2-input: refused: 'drv.ps2-input' is in use by 'desktop.windows'",
             "Store formatted: 8 slots x 320 sectors",
-            "PHASE28 SELFTEST PASS"
+            "PHASE29 SELFTEST PASS"
         )
     Remove-Item $disk -ErrorAction SilentlyContinue
 
@@ -565,8 +565,8 @@ try {
     $disk = New-TestDisk "persist"
     Invoke-Case -Name "Legacy / BIOS + persistent snapshot store (boot 1: format/save/verify)" -Edition "legacy" -Firmware "bios" `
         -DiskPath $disk -Commands @("store format", "tmpfs write /persist phase24", "store save keep1", "store verify keep1", "store list", "exit") -Expected @(
-            "Nano OS 0.28.0",
-            "Phase 28 - signed loadable modules",
+            "Nano OS 0.29.0",
+            "Phase 29 - signed local packages",
             "Store       : unformatted (run 'store format' to create the superblock)",
             "Store formatted: 8 slots x 320 sectors, primary and backup superblocks written",
             "tmpfs file written: /persist (7 bytes)",
@@ -578,7 +578,7 @@ try {
         )
     Invoke-Case -Name "Legacy / BIOS + persistent snapshot store (boot 2: same disk, reload/delete)" -Edition "legacy" -Firmware "bios" `
         -DiskPath $disk -Commands @("store list", "tmpfs", "store verify keep1", "store load keep1", "tmpfs", "tmpfs read /persist", "store delete keep1", "store list", "exit") -Expected @(
-            "Nano OS 0.28.0",
+            "Nano OS 0.29.0",
             "Store       : formatted, generation 2, 1/8 named snapshots, 62 B stored",
             "Total: 1 of 8 slots used, 62 B; generation 2, primary+backup superblocks valid",
             "Total: 0 entries (0 dirs, 0 files, 0 unlinked-open), 0 bytes; heap 0 nodes, 0 B capacity",
@@ -601,7 +601,7 @@ try {
     $disk = New-TestDisk "corrupt-uefi"
     Invoke-Case -Name "Modern / UEFI + persistent store (boot 1: two named snapshots)" -Edition "modern" -Firmware "uefi" `
         -DiskPath $disk -Commands @("store format", "tmpfs write /persist phase24", "store save keep1", "tmpfs rm /persist", "tmpfs write /fresh safe", "store save keep2", "store list", "exit") -Expected @(
-            "Nano OS 0.28.0",
+            "Nano OS 0.29.0",
             "Firmware    : UEFI 64-bit",
             "Store formatted: 8 slots x 320 sectors, primary and backup superblocks written",
             "Snapshot 'keep1' saved: 62 bytes, CRC32 0x",
@@ -613,7 +613,7 @@ try {
     Flip-DiskByte -Path $disk -Offset (32 * 512 + 20)
     Invoke-Case -Name "Modern / UEFI + persistent store (boot 2: corrupt slot 0 payload rejected)" -Edition "modern" -Firmware "uefi" `
         -DiskPath $disk -Commands @("store list", "store verify keep1", "store verify keep2", "store load keep1", "tmpfs", "store delete keep1", "store list", "exit") -Expected @(
-            "Nano OS 0.28.0",
+            "Nano OS 0.29.0",
             "Store       : formatted, generation 3, 2/8 named snapshots, 119 B stored",
             "Store verify 'keep1' failed: integrity check failed (CRC32 or snapshot structure)",
             "Snapshot 'keep2' verified: slot 1, 57 bytes, CRC32 0x",
@@ -625,7 +625,7 @@ try {
     Clear-DiskSectors -Path $disk -Offset 0 -Count 512
     Invoke-Case -Name "Modern / UEFI + persistent store (boot 3: primary superblock recovered from backup)" -Edition "modern" -Firmware "uefi" `
         -DiskPath $disk -Commands @("store", "store verify keep2", "store list", "store delete keep2", "store list", "exit") -Expected @(
-            "Nano OS 0.28.0",
+            "Nano OS 0.29.0",
             "Store       : formatted, generation 4, 1/8 named snapshots, 57 B stored; recovered from backup superblock",
             "Counters    : 0 format, 0 save, 0 load, 0 verify, 0 delete, 0 corrupt, 0 I/O errors, 1 backup recoveries",
             "Snapshot 'keep2' verified: slot 1, 57 bytes, CRC32 0x",
@@ -659,7 +659,7 @@ try {
             "console only, desktop not loaded",
             "desktop.windows loaded, 40 KiB",
             "Store formatted: 8 slots x 320 sectors",
-            "PHASE28 SELFTEST PASS",
+            "PHASE29 SELFTEST PASS",
             "Selection saved to disk",
             "install: failed: not booted from the installer medium"
         )
@@ -679,7 +679,7 @@ try {
             "module checksum mismatch",
             "text console only",
             "console only, desktop not loaded",
-            "PHASE28 SELFTEST PASS"
+            "PHASE29 SELFTEST PASS"
         )
     # Undo the damage, then forge: change a byte and fix up the checksum.
     Flip-DiskByte -Path $disk -Offset ((18432 + 2600) * 512 + 100)
@@ -688,6 +688,35 @@ try {
         -DiskPath $disk -Commands @("display", "exit") -Expected @(
             "module signature is not valid",
             "text console only"
+        )
+    Remove-Item $disk -ErrorAction SilentlyContinue
+
+    $disk = New-TestDisk "package" -MiB 16
+    Invoke-Case -Name "Installer / UEFI (disk for a local package)" -Edition "modern" -Firmware "uefi" -Installer `
+        -DiskPath $disk -Commands @("install disk erase", "exit") -Expected @(
+            "install: ok, the disk boots without this medium (UEFI)"
+        )
+    $builder = Join-Path $Root "target\release\nano-image-builder.exe"
+    & $builder add-package $disk (Join-Path $Root "dist\packages\tool.crc32.npk") | Out-Host
+    Invoke-Case -Name "Installed disk / UEFI, install and run a package" -Edition "modern" -Firmware "uefi" -NoCdrom `
+        -DiskPath $disk -Commands @("run tool.crc32 123456789", "module install tool.crc32", "run tool.crc32 123456789", "exit") -Expected @(
+            "run tool.crc32: not an active package module",
+            "tool.crc32 loaded",
+            "crc32 0xcbf43926 (9 bytes)",
+            "Selection saved to disk"
+        )
+    Invoke-Case -Name "Installed disk / UEFI, package kept and removed" -Edition "modern" -Firmware "uefi" -NoCdrom `
+        -DiskPath $disk -Commands @("run tool.crc32 123456789", "module remove tool.crc32", "run tool.crc32 123456789", "exit") -Expected @(
+            "crc32 0xcbf43926 (9 bytes)",
+            "module remove tool.crc32: ok",
+            "run tool.crc32: not an active package module"
+        )
+    # One altered byte of the package: (data start + package area) * 512.
+    Flip-DiskByte -Path $disk -Offset ((18432 + 3112) * 512 + 40)
+    Invoke-Case -Name "Installed disk / UEFI, altered package refused" -Edition "modern" -Firmware "uefi" -NoCdrom `
+        -DiskPath $disk -Commands @("module install tool.crc32", "exit") -Expected @(
+            "package signature is not valid",
+            "module install tool.crc32: no such module"
         )
     Remove-Item $disk -ErrorAction SilentlyContinue
 
@@ -707,11 +736,11 @@ try {
 
     Write-Host ""
     if ($script:failures -eq 0) {
-        Write-Host "=== All Phase 28 tests passed ==="
+        Write-Host "=== All Phase 29 tests passed ==="
         exit 0
     }
 
-    Write-Host "=== $($script:failures) Phase 28 test(s) failed ===" -ForegroundColor Red
+    Write-Host "=== $($script:failures) Phase 29 test(s) failed ===" -ForegroundColor Red
     exit 1
 }
 finally {

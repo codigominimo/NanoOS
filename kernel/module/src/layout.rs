@@ -9,12 +9,17 @@ pub const SECTOR: usize = 512;
 pub const ESP_START: u32 = 2048;
 pub const ESP_SECTORS: u32 = 16 * 1024;
 pub const DATA_START: u32 = ESP_START + ESP_SECTORS;
-pub const DATA_SECTORS: u32 = MODULE_OFFSET + MODULE_SECTORS;
-/// Data partition size written by the first installer, without a module area.
-const OLD_DATA_SECTORS: u32 = 2600;
+pub const DATA_SECTORS: u32 = PACKAGE_OFFSET + PACKAGE_SLOTS * PACKAGE_SECTORS;
+/// Data partition sizes written by earlier installers: without a module area
+/// and without package slots.
+const OLD_DATA_SECTORS: [u32; 2] = [2600, 3112];
 /// Where the loadable module is kept, relative to the data partition.
 pub const MODULE_OFFSET: u32 = 2600;
 pub const MODULE_SECTORS: u32 = 512;
+/// Slots for local packages, after the module.
+pub const PACKAGE_OFFSET: u32 = MODULE_OFFSET + MODULE_SECTORS;
+pub const PACKAGE_SLOTS: u32 = 4;
+pub const PACKAGE_SECTORS: u32 = 64;
 /// Smallest disk the installer accepts.
 pub const MIN_DISK_SECTORS: u32 = DATA_START + DATA_SECTORS;
 /// Sector of the saved selection, relative to the data partition.  It follows
@@ -55,8 +60,9 @@ fn table(data_sectors: u32) -> [u8; SECTOR] {
 /// Whether `sector` is a partition table written by an installer.  Other disks
 /// are never treated as installed.
 pub fn is_installed(sector: &[u8; SECTOR]) -> bool {
-    [DATA_SECTORS, OLD_DATA_SECTORS]
+    [DATA_SECTORS]
         .iter()
+        .chain(&OLD_DATA_SECTORS)
         .any(|&sectors| sector[TABLE..] == table(sectors)[TABLE..])
 }
 
@@ -100,7 +106,9 @@ mod tests {
     #[test]
     fn only_the_exact_partition_table_counts_as_installed() {
         assert!(is_installed(&mbr()));
-        assert!(is_installed(&table(OLD_DATA_SECTORS)));
+        for sectors in OLD_DATA_SECTORS {
+            assert!(is_installed(&table(sectors)));
+        }
         assert!(!is_installed(&[0; SECTOR]));
         let mut other = mbr();
         other[TABLE + 4] = 0x83;
