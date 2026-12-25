@@ -13,9 +13,13 @@ pub mod ata;
 pub mod boot;
 pub mod console;
 pub mod cpu;
+#[cfg(target_arch = "x86_64")]
+pub mod desktop;
 pub mod crc32;
 #[cfg(target_arch = "x86_64")]
+#[cfg(target_arch = "x86_64")]
 pub mod framebuffer;
+#[cfg(target_arch = "x86_64")]
 #[cfg(target_arch = "x86_64")]
 mod font8x16;
 pub mod frames;
@@ -44,7 +48,7 @@ use core::panic::PanicInfo;
 
 /// Human readable Nano OS version.  Kept in one place so both kernels report
 /// exactly the same value.
-pub const VERSION: &str = "0.26.0";
+pub const VERSION: &str = "0.27.0";
 
 /// Stop the CPU forever.  Interrupts are disabled first so an interrupt cannot
 /// wake the halted core.  Any queued serial bytes are flushed synchronously

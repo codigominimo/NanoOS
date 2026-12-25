@@ -78,7 +78,7 @@
 //! arguments) terminated by an empty string (a trailing double NUL) and
 //! appends them to `argv[0]` (at most seven extra arguments, 64 bytes each,
 //! block at most 512 bytes).  The environment is the fixed default list
-//! `OS=Nano OS`, `VERSION=0.26.0`, `PATH=/bin` and `ARCH=x86-64`/`i686`.
+//! `OS=Nano OS`, `VERSION=0.27.0`, `PATH=/bin` and `ARCH=x86-64`/`i686`.
 //!
 //! `open` flags are `O_RDONLY` (0), `O_WRONLY` (1), `O_RDWR` (2), `O_CREAT`
 //! (4), `O_TRUNC` (8) and `O_APPEND` (16).  Initrd entries accept only plain
@@ -276,7 +276,7 @@ const MAX_ARG_LEN: usize = 64;
 const STARTUP_STACK_MARGIN: u64 = 1024;
 
 const ENV_OS: &[u8] = b"OS=Nano OS";
-const ENV_VERSION: &[u8] = b"VERSION=0.26.0";
+const ENV_VERSION: &[u8] = b"VERSION=0.27.0";
 const ENV_PATH: &[u8] = b"PATH=/bin";
 #[cfg(target_arch = "x86_64")]
 const ENV_ARCH: &[u8] = b"ARCH=x86-64";

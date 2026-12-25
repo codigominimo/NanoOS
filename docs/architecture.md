@@ -5,7 +5,8 @@
 | Ruta | Contenido | Portable |
 | --- | --- | --- |
 | `kernel/module/` | `nano-module`: manifiestos, recorrido PCI abstracto, registro de módulos. `no_std`, sin dependencias ni `unsafe`, con pruebas en el host | Sí |
-| `kernel/core/` | `nano-core`: memoria, interrupciones, tareas, procesos, archivos, controladores y ganchos de módulos | No (x86) |
+| `kernel/core/` | `nano-core`: memoria, interrupciones, tareas, procesos, archivos, controladores, ganchos y cargador de módulos | No (x86) |
+| `kernel/desktop/` | `nano-desktop`: gestor de ventanas, módulo cargable | No (x86-64) |
 | `kernel/legacy/`, `kernel/modern/` | Entrada i686 (Multiboot2) y x86-64 (protocolo Limine) | No |
 | `kernel/user/` | Programas de anillo 3 | No |
 | `modules/` | Manifiestos `.nmod` incluidos en la imagen | Sí |
@@ -27,16 +28,17 @@ Los macromódulos del perfil se eligen en la línea de órdenes del kernel:
 | Contrato | Versión | Dónde |
 | --- | --- | --- |
 | Manifiesto de módulo | `nmod 1` | `kernel/module/src/manifest.rs` |
-| Disco instalado | MBR + ESP + datos; selección `NANOCFG1` | `kernel/module/src/layout.rs` |
+| ABI de módulos cargables | 1 (tablas `repr(C)`) | `kernel/module/src/abi.rs` |
+| Archivo de módulo | `NKO1` | `kernel/module/src/image.rs` |
+| Disco instalado | MBR + ESP + datos; selección `NANOCFG1`; módulo en el sector 2600 de datos | `kernel/module/src/layout.rs` |
 | Capacidades | `interfaz@versión` (`block@1`, `input@1`) | manifiestos |
 | Módulos | `nombre>=x.y.z`, compatible dentro de la misma versión mayor | manifiestos |
 | Llamadas al sistema | números 1 a 54, por `int 0x80`; **sin número de versión todavía** | `kernel/core/src/user.rs` |
 | IPC | solo tuberías anónimas; sin protocolo de mensajes | `kernel/core/src/user.rs` |
 
-Ninguna estructura de Rust cruza hoy un límite binario entre componentes
-compilados por separado, porque todo se enlaza en una sola imagen. Antes de
-cargar módulos desde disco hay que definir esa ABI (`repr(C)` y tabla de
-funciones versionada).
+Entre el kernel y un módulo cargable solo cruzan estructuras `repr(C)` y dos
+tablas de funciones versionadas. El resto del código se enlaza en una sola
+imagen.
 
 ## Modelo de módulos
 
@@ -44,8 +46,9 @@ funciones versionada).
   dependencia de una. El conjunto se recalcula desde las raíces, así que un
   componente compartido existe una vez y sobrevive mientras alguien lo necesite.
 - **Activo**: instalado y con su código en marcha.
-- **Cargado**: todavía no existe como estado aparte; todo el código está en la
-  imagen del kernel.
+- **Cargado**: solo `desktop.windows` tiene su código fuera de la imagen; se
+  carga al activarlo y se libera al quitarlo. Los demás módulos van enlazados
+  en el kernel.
 
 Tipos: `base`, `driver`, `core`, `service`, `macro`. Activación: `boot` o
 `demand`. Descarga: `safe` o `never`. Solo se declara `safe` cuando hay una
@@ -60,7 +63,9 @@ parada comprobada (ATA por sondeo sin IRQ, almacén, tarea gráfica).
 | Registro sin contadores de referencias | El cierre de dependencias desde las raíces no puede desincronizarse | Recalcular al cambiar |
 | Parada cooperativa de la tarea gráfica | Evita matar una tarea que tenga el cerrojo de dibujo | Hasta un tick de espera |
 | `desktop` como primer macromódulo | Es el único con capacidades reales; `server` exige una pila de red que no existe | — |
-| Kernel monolítico por ahora | Separar controladores requiere antes un cargador y una ABI | No se ahorra RAM de código al quitar un módulo |
+| Módulos cargables en anillo 0 | El dibujo comparte memoria y cerrojo con la consola | Sin aislamiento: un fallo del módulo detiene el sistema |
+| Formato plano `NKO1` | El kernel no interpreta ELF | Hace falta empaquetar en el anfitrión |
+| Controladores aún en el kernel | Solo el escritorio se ha separado | Quitarlos no ahorra RAM de código |
 
 ## Hoja de ruta
 
@@ -71,7 +76,8 @@ poll/epoll/select) tienen su informe en `docs/`.
 | --- | --- | --- |
 | 25 (hecha) | Detección PCI, manifiestos, resolución, macromódulo `desktop` | `scripts/test.ps1` |
 | 26 (hecha, solo UEFI) | Instalador mínimo: particiones, copiar Base+Core a disco, persistir la selección de módulos | Arrancar desde disco sin la ISO y conservar la selección |
-| 27 | Paquetes locales firmados y cargador de módulos con ABI versionada | Un módulo ausente de la imagen se instala, se verifica y se ejecuta; uno alterado se rechaza |
+| 27 (hecha, solo x86-64) | Cargador de módulos con ABI versionada; escritorio fuera del kernel | El módulo se carga desde ISO y disco; uno dañado se rechaza |
+| Siguiente | Firma de módulos y paquetes locales | Un módulo alterado o sin firma válida se rechaza |
 | 28 | Actualización atómica y recuperación | Cortar la actualización y arrancar la versión anterior |
 | 29 | AHCI y virtio (bloque y red) | Persistencia en q35 sin IDE |
 | 30 | Red (IPv4, UDP, TCP) y macromódulo `server` con HTTP fuera del kernel | Petición HTTP desde el host; TLS en una fase posterior |

@@ -66,7 +66,7 @@ pub extern "C" fn kernel_main() -> ! {
     boot::print_banner("Modern", "x86-64 (64-bit)");
     boot::print_key_value("Arch", "x86-64 / AMD64 (64-bit)");
     boot::print_key_value("Boot", "Limine protocol (base revision 6)");
-    boot::print_key_value("Kernel", "Nano Core 0.26.0");
+    boot::print_key_value("Kernel", "Nano Core 0.27.0");
     boot::print_key_value(
         "Display",
         if framebuffer_ready {
@@ -187,8 +187,12 @@ pub extern "C" fn kernel_main() -> ! {
     }
 
     boot::print_section("Modules");
-    if let Some(image) = limine::first_module() {
-        nano_core::installer::set_image(image);
+    for file in limine::modules() {
+        if file.starts_with(nano_module_magic()) {
+            nano_core::desktop::set_source(file);
+        } else {
+            nano_core::installer::set_image(file);
+        }
     }
     nano_core::modules::activate(limine::cmdline().unwrap_or(""));
     if nano_core::modules::active("core.store") {
@@ -196,9 +200,14 @@ pub extern "C" fn kernel_main() -> ! {
     }
 
     println!();
-    println!("Nano OS Phase 26 ready");
+    println!("Nano OS Phase 27 ready");
     println!("Type 'help' for commands. Serial console is COM1 (115200 8N1).");
     task::start()
+}
+
+/// First bytes of a loadable module file.
+fn nano_module_magic() -> &'static [u8] {
+    b"NKO1"
 }
 
 /// Hand the Limine framebuffer to the text console.  Returns false when the

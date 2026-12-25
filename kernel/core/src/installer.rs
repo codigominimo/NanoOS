@@ -55,6 +55,17 @@ fn write(lba: u32, data: &[u8; SECTOR]) -> Result<(), &'static str> {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn module_file() -> Option<&'static [u8]> {
+    crate::desktop::source()
+}
+
+/// Loadable modules exist only for x86-64.
+#[cfg(not(target_arch = "x86_64"))]
+fn module_file() -> Option<&'static [u8]> {
+    None
+}
+
 fn copy(image: &[u8], modules: &str) -> Result<(), &'static str> {
     let zero = [0; SECTOR];
     // Invalidate the old partition table before touching anything else.
@@ -68,6 +79,15 @@ fn copy(image: &[u8], modules: &str) -> Result<(), &'static str> {
     write(layout::DATA_START, &zero)?;
     write(layout::DATA_START + 1, &zero)?;
     save_selection(modules)?;
+    let module = module_file().ok_or("the installer medium has no module file")?;
+    if module.len() > layout::MODULE_SECTORS as usize * SECTOR {
+        return Err("the module file is too large");
+    }
+    for (index, chunk) in module.chunks(SECTOR).enumerate() {
+        let mut sector = [0; SECTOR];
+        sector[..chunk.len()].copy_from_slice(chunk);
+        write(layout::DATA_START + layout::MODULE_OFFSET + index as u32, &sector)?;
+    }
 
     for (index, chunk) in image.chunks_exact(SECTOR).enumerate() {
         let mut sector = [0; SECTOR];

@@ -91,7 +91,7 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
     boot::print_banner("Legacy", "i686 (32-bit)");
     boot::print_key_value("Arch", "i686 / x86 (32-bit)");
     boot::print_key_value("Boot", "Multiboot2");
-    boot::print_key_value("Kernel", "Nano Core 0.26.0");
+    boot::print_key_value("Kernel", "Nano Core 0.27.0");
 
     if magic != MULTIBOOT2_BOOTLOADER_MAGIC {
         println!(
@@ -205,7 +205,7 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
     }
 
     println!();
-    println!("Nano OS Phase 26 ready");
+    println!("Nano OS Phase 27 ready");
     println!("Type 'help' for commands. Serial console is COM1 (115200 8N1).");
     task::start()
 }

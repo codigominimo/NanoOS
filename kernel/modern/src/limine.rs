@@ -286,17 +286,15 @@ pub fn executable_address() -> Option<&'static ExecutableAddressResponse> {
     unsafe { response(ptr::addr_of!(EXECUTABLE_ADDRESS_REQUEST)) }
 }
 
-/// The first module loaded with the kernel, if any.
-pub fn first_module() -> Option<&'static [u8]> {
-    let response = unsafe { response(ptr::addr_of!(MODULE_REQUEST)) }?;
-    if response.module_count == 0 || response.modules.is_null() {
-        return None;
-    }
-    unsafe {
-        let file = (*response.modules).as_ref()?;
+/// The modules loaded with the kernel.
+pub fn modules() -> impl Iterator<Item = &'static [u8]> {
+    let response = unsafe { response(ptr::addr_of!(MODULE_REQUEST)) };
+    let count = response.map_or(0, |r| if r.modules.is_null() { 0 } else { r.module_count });
+    (0..count).filter_map(move |index| unsafe {
+        let file = (*response?.modules.add(index as usize)).as_ref()?;
         if file.address.is_null() {
             return None;
         }
         Some(core::slice::from_raw_parts(file.address, file.size as usize))
-    }
+    })
 }
