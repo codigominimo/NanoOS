@@ -704,7 +704,7 @@ fn draw_header(screen: &Screen) {
     screen.fill(Rect::new(0, 0, screen.width, HEADER_HEIGHT), background);
 
     let mut line = Line::EMPTY;
-    line.push_str("Nano OS 0.22.0   |   Nano GUI windows + pointer + keys   |   Modern x86-64   |   ");
+    line.push_str("Nano OS 0.23.0   |   Nano GUI windows + pointer + keys   |   Modern x86-64   |   ");
     line.push_usize(WINDOW_COUNT);
     line.push_str(" windows");
     screen.draw_text(
@@ -1252,7 +1252,7 @@ pub fn init(info: Info) -> bool {
 
     screen.windows[CONSOLE_WINDOW] = build_window(
         Rect::new(MARGIN, area_y, console_width, area_height),
-        "Console - Nano Core 0.22.0",
+        "Console - Nano Core 0.23.0",
     );
     screen.windows[SYSTEM_WINDOW] = build_window(
         Rect::new(right_x, area_y, right_width, system_height),
@@ -1569,7 +1569,7 @@ pub fn print_status() {
 pub fn run_selftest() -> bool {
     let screen = screen();
     if !screen.enabled {
-        crate::println!("  [10/25] display windows    : FAIL (no framebuffer)");
+        crate::println!("  [10/26] display windows    : FAIL (no framebuffer)");
         return false;
     }
 
@@ -1679,7 +1679,7 @@ pub fn run_selftest() -> bool {
     let passed = pixel_ok && stable && pointer_ok && edit_ok && windows_ok && columns_ok;
 
     crate::println!(
-        "  [10/25] display windows    : {} ({}x{} @ {} bpp, {} windows, {}x{} console, {} then {} redraws, pixel {}, pointer/focus {}, key edit {})",
+        "  [10/26] display windows    : {} ({}x{} @ {} bpp, {} windows, {}x{} console, {} then {} redraws, pixel {}, pointer/focus {}, key edit {})",
         if passed { "PASS" } else { "FAIL" },
         screen.width,
         screen.height,

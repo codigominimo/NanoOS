@@ -63,6 +63,7 @@
 //! | 47 | `epoll_create1` | flags (`EPOLL_CLOEXEC` 1)     | epoll fd or -1 |
 //! | 48 | `epoll_ctl` | epoll fd, packed target/op, event pointer | 0 or -1 |
 //! | 49 | `epoll_wait` | epoll fd, 16-byte request pointer | ready events, 0 on timeout, or -1 |
+//! | 50 | `select`   | 24-byte bitmap block pointer, nfds (0..64), timeout ms | ready-bit total, 0 on timeout, or -1 |
 //!
 //! Every user process starts with an argument and environment vector on its
 //! stack: the initial stack pointer points at an `argc` word followed by
@@ -73,7 +74,7 @@
 //! arguments) terminated by an empty string (a trailing double NUL) and
 //! appends them to `argv[0]` (at most seven extra arguments, 64 bytes each,
 //! block at most 512 bytes).  The environment is the fixed default list
-//! `OS=Nano OS`, `VERSION=0.22.0`, `PATH=/bin` and `ARCH=x86-64`/`i686`.
+//! `OS=Nano OS`, `VERSION=0.23.0`, `PATH=/bin` and `ARCH=x86-64`/`i686`.
 //!
 //! `open` flags are `O_RDONLY` (0), `O_WRONLY` (1), `O_RDWR` (2), `O_CREAT`
 //! (4), `O_TRUNC` (8) and `O_APPEND` (16).  Initrd entries accept only plain
@@ -158,6 +159,12 @@
 //! the signed millisecond timeout.  Interests retain their target descriptions
 //! until removed or the last epoll descriptor closes, so targets survive closing
 //! the original fd and clean up through the reference-counted lifecycle.
+//! Phase 23 adds the `EPOLLET` edge-triggered and `EPOLLONESHOT` one-shot
+//! interest flags (one-shot re-arms through `EPOLL_CTL_MOD`) and `SYS_SELECT`
+//! over three 64-bit fd-set bitmaps (`readfds`/`writefds`/`exceptfds`, up to 64
+//! descriptors): ready bits replace the bitmaps, `exceptfds` reports `POLLERR`
+//! and `POLLHUP`, and the ready-bit total is returned; timeouts and blocking
+//! waits share the poll wait queue.
 //!
 //! PIDs pack the slot index in the low byte and a per-slot generation in the
 //! upper bits, so a stale PID from a recycled slot is rejected.  Finished user
@@ -234,6 +241,7 @@ pub const SYS_POLL: u64 = 46;
 pub const SYS_EPOLL_CREATE1: u64 = 47;
 pub const SYS_EPOLL_CTL: u64 = 48;
 pub const SYS_EPOLL_WAIT: u64 = 49;
+pub const SYS_SELECT: u64 = 50;
 
 const MAX_WRITE: u64 = 4096;
 const MAX_PATH: u64 = 256;
@@ -251,7 +259,7 @@ const MAX_ARG_LEN: usize = 64;
 const STARTUP_STACK_MARGIN: u64 = 1024;
 
 const ENV_OS: &[u8] = b"OS=Nano OS";
-const ENV_VERSION: &[u8] = b"VERSION=0.22.0";
+const ENV_VERSION: &[u8] = b"VERSION=0.23.0";
 const ENV_PATH: &[u8] = b"PATH=/bin";
 #[cfg(target_arch = "x86_64")]
 const ENV_ARCH: &[u8] = b"ARCH=x86-64";
@@ -327,6 +335,11 @@ const EPOLLOUT: u32 = 0x004;
 const EPOLLERR: u32 = 0x008;
 const EPOLLHUP: u32 = 0x010;
 const EPOLL_EVENT_MASK: u32 = EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP;
+const EPOLLONESHOT: u32 = 1 << 30;
+const EPOLLET: u32 = 1 << 31;
+const EPOLL_CTL_MASK: u32 = EPOLL_EVENT_MASK | EPOLLONESHOT | EPOLLET;
+const SELECT_BLOCK_SIZE: u64 = 24;
+const MAX_SELECT_FDS: u32 = 64;
 
 const PROGRAM_USER: u64 = 0;
 const PROGRAM_HELPER: u64 = 1;
@@ -457,14 +470,18 @@ fn pipes() -> &'static mut [Pipe; MAX_PIPES] {
 
 /// One registered interest in an epoll instance.  `desc` is the shared
 /// description index retained by the interest entry; `events` is the requested
-/// `EPOLLIN`/`EPOLLOUT` mask (with optional `EPOLLERR`/`EPOLLHUP` bits) and
-/// `data` is the opaque cookie returned with ready events.
+/// `EPOLLIN`/`EPOLLOUT` mask (with optional `EPOLLERR`/`EPOLLHUP` bits and the
+/// `EPOLLET`/`EPOLLONESHOT` control flags) and `data` is the opaque cookie
+/// returned with ready events.  `armed` tracks one-shot delivery and
+/// `last_revents` records the edge-triggered readiness already observed.
 #[derive(Clone, Copy)]
 struct EpollEntry {
     used: bool,
     desc: u8,
     events: u32,
     data: u64,
+    armed: bool,
+    last_revents: u32,
 }
 
 impl EpollEntry {
@@ -473,6 +490,8 @@ impl EpollEntry {
         desc: 0,
         events: 0,
         data: 0,
+        armed: false,
+        last_revents: 0,
     };
 }
 
@@ -902,7 +921,10 @@ fn epoll_entry_revents(desc_index: usize, requested: u32) -> u32 {
 }
 
 /// Collect ready interest entries in registration order up to `max_events`.
-/// The caller holds interrupts disabled and supplies a validated count.
+/// Level-triggered entries report whenever ready; `EPOLLET` entries report
+/// only newly ready bits compared with `last_revents`; `EPOLLONESHOT` entries
+/// disarm after one delivery until `EPOLL_CTL_MOD` re-arms them.  The caller
+/// holds interrupts disabled and supplies a validated count.
 fn epoll_collect(
     index: usize,
     max_events: usize,
@@ -916,13 +938,27 @@ fn epoll_collect(
     while entry_index < MAX_EPOLL_ENTRIES && count < max_events {
         let entry = epolls()[index].entries[entry_index];
         if entry.used {
-            let revents = epoll_entry_revents(entry.desc as usize, entry.events);
-            if revents != 0 {
-                results[count] = EpollResult {
-                    events: revents,
-                    data: entry.data,
-                };
-                count += 1;
+            let current = epoll_entry_revents(entry.desc as usize, entry.events);
+            if current == 0 {
+                if entry.events & EPOLLET != 0 {
+                    epolls()[index].entries[entry_index].last_revents = 0;
+                }
+            } else {
+                let oneshot = entry.events & EPOLLONESHOT != 0;
+                let edge = entry.events & EPOLLET != 0;
+                if (!oneshot || entry.armed) && (!edge || current & !entry.last_revents != 0) {
+                    results[count] = EpollResult {
+                        events: current,
+                        data: entry.data,
+                    };
+                    count += 1;
+                    if oneshot {
+                        epolls()[index].entries[entry_index].armed = false;
+                    }
+                    if edge {
+                        epolls()[index].entries[entry_index].last_revents = current;
+                    }
+                }
             }
         }
         entry_index += 1;
@@ -931,7 +967,9 @@ fn epoll_collect(
 }
 
 /// Readiness predicate used by `task::wait_on` while a task sleeps in
-/// `SYS_EPOLL_WAIT`; runs with interrupts disabled.
+/// `SYS_EPOLL_WAIT`; runs with interrupts disabled.  Edge-triggered entries
+/// clear their observed mask when readiness drops to zero so a later return
+/// to readiness is a fresh edge.
 fn epoll_any_ready(index: usize) -> bool {
     if index >= MAX_EPOLLS || !epolls()[index].used {
         return false;
@@ -939,8 +977,17 @@ fn epoll_any_ready(index: usize) -> bool {
     let mut entry_index = 0usize;
     while entry_index < MAX_EPOLL_ENTRIES {
         let entry = epolls()[index].entries[entry_index];
-        if entry.used && epoll_entry_revents(entry.desc as usize, entry.events) != 0 {
-            return true;
+        if entry.used {
+            let current = epoll_entry_revents(entry.desc as usize, entry.events);
+            if current == 0 {
+                if entry.events & EPOLLET != 0 && entry.last_revents != 0 {
+                    epolls()[index].entries[entry_index].last_revents = 0;
+                }
+            } else if (entry.events & EPOLLONESHOT == 0 || entry.armed)
+                && (entry.events & EPOLLET == 0 || current & !entry.last_revents != 0)
+            {
+                return true;
+            }
         }
         entry_index += 1;
     }
@@ -1037,7 +1084,7 @@ fn epoll_ctl_impl(epfd: u64, packed: u64, event_ptr: u64) -> i64 {
             }
         };
         data = unsafe { core::ptr::read_unaligned(block.as_ptr().add(4) as *const u64) };
-        if events & !EPOLL_EVENT_MASK != 0 {
+        if events & !EPOLL_CTL_MASK != 0 {
             INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
             return -1;
         }
@@ -1109,6 +1156,8 @@ fn epoll_ctl_impl(epfd: u64, packed: u64, event_ptr: u64) -> i64 {
                 desc: target_desc as u8,
                 events,
                 data,
+                armed: true,
+                last_revents: 0,
             };
         }
         EPOLL_CTL_MOD => {
@@ -1119,8 +1168,11 @@ fn epoll_ctl_impl(epfd: u64, packed: u64, event_ptr: u64) -> i64 {
                 INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
                 return -1;
             };
-            epolls()[ep_index].entries[entry_index].events = events;
-            epolls()[ep_index].entries[entry_index].data = data;
+            let entry = &mut epolls()[ep_index].entries[entry_index];
+            entry.events = events;
+            entry.data = data;
+            entry.armed = true;
+            entry.last_revents = 0;
         }
         _ => {
             let Some(entry_index) = found else {
@@ -1228,6 +1280,142 @@ fn epoll_wait_impl(epfd: u64, wait_ptr: u64) -> i64 {
         let slept = task::wait_on(&POLL_WAIT, deadline, || epoll_any_ready(ep_index));
         if slept {
             blocked = true;
+        }
+    }
+}
+
+/// Evaluate the three 64-bit fd-set bitmaps used by `SYS_SELECT`.  Bit `fd`
+/// corresponds to descriptor `fd` (0..63).  A set bit requests that descriptor
+/// in that set; the returned masks contain only ready descriptors and the
+/// count is the total number of ready bits across the three returned sets.
+/// Any requested descriptor that is not a valid readable/writable descriptor
+/// returns `Err(())`, matching select's single error result.
+fn select_masks(readfds: u64, writefds: u64, exceptfds: u64) -> Result<(u64, u64, u64, u32), ()> {
+    let mut ready_read = 0u64;
+    let mut ready_write = 0u64;
+    let mut ready_except = 0u64;
+    let mut count = 0u32;
+    let mut fd = 0u32;
+    while fd < MAX_SELECT_FDS {
+        let bit = 1u64 << fd;
+        if (readfds | writefds | exceptfds) & bit != 0 {
+            let base = poll_entry_revents(fd as i32, POLLIN | POLLOUT);
+            if base & POLLNVAL != 0 {
+                return Err(());
+            }
+            if readfds & bit != 0 && base & (POLLIN | POLLHUP) != 0 {
+                ready_read |= bit;
+                count += 1;
+            }
+            if writefds & bit != 0 && base & (POLLOUT | POLLERR) != 0 {
+                ready_write |= bit;
+                count += 1;
+            }
+            if exceptfds & bit != 0 && base & (POLLERR | POLLHUP) != 0 {
+                ready_except |= bit;
+                count += 1;
+            }
+        }
+        fd += 1;
+    }
+    Ok((ready_read, ready_write, ready_except, count))
+}
+
+/// Write the three result bitmaps back to the 24-byte select block.
+fn select_write_block(pointer: u64, readfds: u64, writefds: u64, exceptfds: u64) {
+    unsafe {
+        core::ptr::write_unaligned(pointer as *mut u64, readfds);
+        core::ptr::write_unaligned((pointer + 8) as *mut u64, writefds);
+        core::ptr::write_unaligned((pointer + 16) as *mut u64, exceptfds);
+    }
+}
+
+/// `SYS_SELECT`: arguments are a pointer to a 24-byte block of three `u64`
+/// bitmaps (`readfds` @0, `writefds` @8, `exceptfds` @16), `nfds` (0..64) and
+/// a signed millisecond timeout in argument `c`.  Bits at or above `nfds` are
+/// ignored.  Ready bits replace the input bitmaps and the ready-bit total is
+/// returned; `0` means timeout, `-1` means invalid arguments or an invalid
+/// requested descriptor (reported as select's single error result).
+fn select_impl(block_ptr: u64, nfds: u64, timeout_raw: u64) -> i64 {
+    if block_ptr == 0 || nfds > MAX_SELECT_FDS as u64 {
+        INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+        return -1;
+    }
+    let timeout_ms = timeout_raw as u32 as i32 as i64;
+    let Some(_block) = user_buffer(block_ptr, SELECT_BLOCK_SIZE) else {
+        INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+        return -1;
+    };
+    if !user_writable(block_ptr, SELECT_BLOCK_SIZE) {
+        INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+        return -1;
+    }
+    let mask = if nfds == 0 {
+        0
+    } else if nfds >= MAX_SELECT_FDS as u64 {
+        u64::MAX
+    } else {
+        (1u64 << nfds) - 1
+    };
+    let readfds = unsafe { core::ptr::read_unaligned(block_ptr as *const u64) } & mask;
+    let writefds = unsafe { core::ptr::read_unaligned((block_ptr + 8) as *const u64) } & mask;
+    let exceptfds = unsafe { core::ptr::read_unaligned((block_ptr + 16) as *const u64) } & mask;
+    let (mut out_read, mut out_write, mut out_except, mut ready) =
+        match select_masks(readfds, writefds, exceptfds) {
+            Ok(values) => values,
+            Err(()) => {
+                INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+                return -1;
+            }
+        };
+    let timeout = poll_timeout_ticks(timeout_ms);
+    let start = interrupts::ticks();
+    let deadline = match timeout {
+        None => u32::MAX,
+        Some(ticks) => start.wrapping_add(ticks),
+    };
+    let mut blocked = false;
+    loop {
+        if ready != 0 {
+            select_write_block(block_ptr, out_read, out_write, out_except);
+            SELECT_READY_FDS.fetch_add(ready, Ordering::Relaxed);
+            if blocked {
+                SELECT_BLOCKED.fetch_add(1, Ordering::Relaxed);
+            }
+            return ready as i64;
+        }
+        if let Some(ticks) = timeout {
+            if ticks == 0 || interrupts::ticks().wrapping_sub(start) >= ticks {
+                if ticks != 0 {
+                    SELECT_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+                }
+                if blocked {
+                    SELECT_BLOCKED.fetch_add(1, Ordering::Relaxed);
+                }
+                select_write_block(block_ptr, 0, 0, 0);
+                return 0;
+            }
+        }
+        let slept = task::wait_on(&POLL_WAIT, deadline, || {
+            match select_masks(readfds, writefds, exceptfds) {
+                Ok((_read, _write, _except, count)) => count != 0,
+                Err(()) => false,
+            }
+        });
+        if slept {
+            blocked = true;
+        }
+        match select_masks(readfds, writefds, exceptfds) {
+            Ok((read, write, except, count)) => {
+                out_read = read;
+                out_write = write;
+                out_except = except;
+                ready = count;
+            }
+            Err(()) => {
+                INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+                return -1;
+            }
         }
     }
 }
@@ -1482,6 +1670,10 @@ static EPOLL_CTL_SUCCESSES: AtomicU32 = AtomicU32::new(0);
 static EPOLL_READY_EVENTS: AtomicU32 = AtomicU32::new(0);
 static EPOLL_BLOCKED: AtomicU32 = AtomicU32::new(0);
 static EPOLL_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+static SELECT_CALLS: AtomicU32 = AtomicU32::new(0);
+static SELECT_BLOCKED: AtomicU32 = AtomicU32::new(0);
+static SELECT_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+static SELECT_READY_FDS: AtomicU32 = AtomicU32::new(0);
 
 /// Counters exposed to the `user` command and the self-test.
 #[derive(Clone, Copy)]
@@ -1573,6 +1765,10 @@ pub struct Stats {
     pub epoll_ready_events: u32,
     pub epoll_blocked: u32,
     pub epoll_timeouts: u32,
+    pub select_calls: u32,
+    pub select_blocked: u32,
+    pub select_timeouts: u32,
+    pub select_ready_fds: u32,
 }
 
 pub fn stats() -> Stats {
@@ -1665,6 +1861,10 @@ pub fn stats() -> Stats {
         epoll_ready_events: EPOLL_READY_EVENTS.load(Ordering::Relaxed),
         epoll_blocked: EPOLL_BLOCKED.load(Ordering::Relaxed),
         epoll_timeouts: EPOLL_TIMEOUTS.load(Ordering::Relaxed),
+        select_calls: SELECT_CALLS.load(Ordering::Relaxed),
+        select_blocked: SELECT_BLOCKED.load(Ordering::Relaxed),
+        select_timeouts: SELECT_TIMEOUTS.load(Ordering::Relaxed),
+        select_ready_fds: SELECT_READY_FDS.load(Ordering::Relaxed),
     }
 }
 
@@ -1845,6 +2045,13 @@ pub fn print_status() {
         active_epoll_entries(),
         MAX_EPOLLS,
         MAX_EPOLLS * MAX_EPOLL_ENTRIES
+    );
+    println!(
+        "  User select : {} select, {} blocked, {} timed out, {} ready fds; three 64-bit fd-set bitmaps (nfds 0..64)",
+        descriptor_totals.select_calls,
+        descriptor_totals.select_blocked,
+        descriptor_totals.select_timeouts,
+        descriptor_totals.select_ready_fds
     );
     let faults = task::fault_stats();
     println!(
@@ -3768,6 +3975,10 @@ pub fn syscall(
         SYS_EPOLL_CREATE1 => epoll_create_impl(a),
         SYS_EPOLL_CTL => epoll_ctl_impl(a, b, c),
         SYS_EPOLL_WAIT => epoll_wait_impl(a, b),
+        SYS_SELECT => {
+            SELECT_CALLS.fetch_add(1, Ordering::Relaxed);
+            select_impl(a, b, c)
+        }
         _ => {
             INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
             -1
@@ -3782,7 +3993,7 @@ pub fn run_selftest() -> bool {
     let slot = match spawn_program("user-test") {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [12/25] user mode           : FAIL ({})", error);
+            println!("  [12/26] user mode           : FAIL ({})", error);
             return false;
         }
     };
@@ -3868,7 +4079,7 @@ pub fn run_selftest() -> bool {
     let passed = main_passed && orphan;
 
     println!(
-        "  [12/25] user mode           : {} (ring 3 ELF, int 0x80, exit {}, {} writes, {} syscalls, {} rejected, helper+child wait {}, wait_status {}, slept {} ticks, clock {}, named spawn {}, files {}/{}/{}, heap {} pages/{} released, orphan {})",
+        "  [12/26] user mode           : {} (ring 3 ELF, int 0x80, exit {}, {} writes, {} syscalls, {} rejected, helper+child wait {}, wait_status {}, slept {} ticks, clock {}, named spawn {}, files {}/{}/{}, heap {} pages/{} released, orphan {})",
         if passed { "PASS" } else { "FAIL" },
         status,
         writes,
@@ -3951,7 +4162,7 @@ pub fn run_fault_selftest() -> bool {
     ) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [15/25] user fault handling  : FAIL ({})", error);
+            println!("  [15/26] user fault handling  : FAIL ({})", error);
             return false;
         }
     };
@@ -3987,7 +4198,7 @@ pub fn run_fault_selftest() -> bool {
         && address_ok;
 
     println!(
-        "  [15/25] user fault handling  : {} (ring-3 #PF vector {}, error {:#x}, ip {:#x}, addr {:#x}, status {}, {}, {}, {})",
+        "  [15/26] user fault handling  : {} (ring-3 #PF vector {}, error {:#x}, ip {:#x}, addr {:#x}, status {}, {}, {}, {})",
         if passed { "PASS" } else { "FAIL" },
         faults.vector,
         faults.error,
@@ -4076,7 +4287,7 @@ pub fn run_protection_selftest() -> bool {
 
     let passed = rodata_ok && guard_ok && nx_ok;
     println!(
-        "  [16/25] user protections    : {} (rodata write {}, guard page {:#x} {}, NX data {})",
+        "  [16/26] user protections    : {} (rodata write {}, guard page {:#x} {}, NX data {})",
         if passed { "PASS" } else { "FAIL" },
         if rodata_ok { "blocked" } else { "error" },
         paging::USER_GUARD_PAGE,
@@ -4101,7 +4312,7 @@ pub fn run_filesystem_selftest() -> bool {
     let slot = match spawn_path("/bin/nano-cat", 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [17/25] initrd ramfs        : FAIL ({})", error);
+            println!("  [17/26] initrd ramfs        : FAIL ({})", error);
             return false;
         }
     };
@@ -4131,7 +4342,7 @@ pub fn run_filesystem_selftest() -> bool {
     let passed = catalog_ok && runtime_ok;
 
     println!(
-        "  [17/25] initrd ramfs        : {} ({} files, {} executables, lookup {}, named spawn exit {}, file open/read/close {}/{}/{}, heap {} pages, {})",
+        "  [17/26] initrd ramfs        : {} ({} files, {} executables, lookup {}, named spawn exit {}, file open/read/close {}/{}/{}, heap {} pages, {})",
         if passed { "PASS" } else { "FAIL" },
         ramfs::catalog().len(),
         ramfs::executable_count(),
@@ -4193,7 +4404,7 @@ pub fn run_tmpfs_selftest() -> bool {
         Ok(slot) => slot,
         Err(error) => {
             tmpfs::mount_reset_defaults();
-            println!("  [18/25] writable tmpfs     : FAIL ({})", error);
+            println!("  [18/26] writable tmpfs     : FAIL ({})", error);
             return false;
         }
     };
@@ -4300,7 +4511,7 @@ pub fn run_tmpfs_selftest() -> bool {
         && cleanup_ok;
 
     println!(
-        "  [18/25] writable tmpfs     : {} (create {}, mkdir {}, rmdir {}, rename {}, truncate {}, writes {}/{} B, seek {}, unlink {}, stat {}, chmod {}, chown {}, utimens {}, mount {}, mount_get {}, snapshot {}/{}/{}, heap released {} pages, overlay {}, exit cleanup {}, {})",
+        "  [18/26] writable tmpfs     : {} (create {}, mkdir {}, rmdir {}, rename {}, truncate {}, writes {}/{} B, seek {}, unlink {}, stat {}, chmod {}, chown {}, utimens {}, mount {}, mount_get {}, snapshot {}/{}/{}, heap released {} pages, overlay {}, exit cleanup {}, {})",
         if passed { "PASS" } else { "FAIL" },
         creates,
         mkdirs,
@@ -4339,7 +4550,7 @@ pub fn run_process_selftest() -> bool {
     let slot = match spawn_path_args("/bin/nano-cat", &extra, 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [19/25] process runtime    : FAIL ({})", error);
+            println!("  [19/26] process runtime    : FAIL ({})", error);
             return false;
         }
     };
@@ -4372,7 +4583,7 @@ pub fn run_process_selftest() -> bool {
         && invalid >= 6;
 
     println!(
-        "  [19/25] process runtime    : {} (argv/env stack, spawnv {}, last argc {}, allocator brk {}, {} pages mapped/{} released, {} rejected, {})",
+        "  [19/26] process runtime    : {} (argv/env stack, spawnv {}, last argc {}, allocator brk {}, {} pages mapped/{} released, {} rejected, {})",
         if passed { "PASS" } else { "FAIL" },
         spawnv,
         last_argc,
@@ -4396,7 +4607,7 @@ pub fn run_descriptor_selftest() -> bool {
     let slot = match spawn_path_args("/bin/nano-cat", &[b"fds"], 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [21/25] shared descriptors  : FAIL ({})", error);
+            println!("  [21/26] shared descriptors  : FAIL ({})", error);
             return false;
         }
     };
@@ -4441,7 +4652,7 @@ pub fn run_descriptor_selftest() -> bool {
         && tmpfs_clean;
 
     println!(
-        "  [21/25] shared descriptors  : {} (ring-3 probe exit {}, fds 3..10, {} dup, {} dup2, {} fcntl, {} inherited, {} close-on-spawn skipped, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
+        "  [21/26] shared descriptors  : {} (ring-3 probe exit {}, fds 3..10, {} dup, {} dup2, {} fcntl, {} inherited, {} close-on-spawn skipped, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
         if passed { "PASS" } else { "FAIL" },
         status,
         dup_calls,
@@ -4469,7 +4680,7 @@ pub fn run_fork_exec_selftest() -> bool {
     let slot = match spawn_path_args("/bin/nano-cat", &[b"forkexec"], 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [22/25] fork and exec        : FAIL ({})", error);
+            println!("  [22/26] fork and exec        : FAIL ({})", error);
             return false;
         }
     };
@@ -4506,7 +4717,7 @@ pub fn run_fork_exec_selftest() -> bool {
         && tmpfs_clean;
 
     println!(
-        "  [22/25] fork and exec        : {} (ring-3 probe exit {}, {} fork, {} exec, {} failed exec rolled back, {} fds inherited by fork, {} cloexec closed on exec, descriptors {}/{} active, tmpfs {}, {})",
+        "  [22/26] fork and exec        : {} (ring-3 probe exit {}, {} fork, {} exec, {} failed exec rolled back, {} fds inherited by fork, {} cloexec closed on exec, descriptors {}/{} active, tmpfs {}, {})",
         if passed { "PASS" } else { "FAIL" },
         status,
         fork_calls,
@@ -4534,7 +4745,7 @@ pub fn run_pipe_selftest() -> bool {
     let slot = match spawn_path_args("/bin/nano-cat", &[b"pipes"], 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [23/25] anonymous pipes    : FAIL ({})", error);
+            println!("  [23/26] anonymous pipes    : FAIL ({})", error);
             return false;
         }
     };
@@ -4592,7 +4803,7 @@ pub fn run_pipe_selftest() -> bool {
         && tmpfs_clean;
 
     println!(
-        "  [23/25] anonymous pipes    : {} (ring-3 probe exit {}, {} pipe, {} read/{} write calls, {} B read/{} B written, {} blocked reads, {} blocked writes, {} EOF reads, {} broken writes, {} would-block, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
+        "  [23/26] anonymous pipes    : {} (ring-3 probe exit {}, {} pipe, {} read/{} write calls, {} B read/{} B written, {} blocked reads, {} blocked writes, {} EOF reads, {} broken writes, {} would-block, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
         if passed { "PASS" } else { "FAIL" },
         status,
         pipe_calls,
@@ -4627,7 +4838,7 @@ pub fn run_poll_selftest() -> bool {
     let slot = match spawn_path_args("/bin/nano-cat", &[b"poll"], 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [24/25] poll readiness      : FAIL ({})", error);
+            println!("  [24/26] poll readiness      : FAIL ({})", error);
             return false;
         }
     };
@@ -4669,7 +4880,7 @@ pub fn run_poll_selftest() -> bool {
         && tmpfs_clean;
 
     println!(
-        "  [24/25] poll readiness      : {} (ring-3 probe exit {}, {} poll, {} blocked, {} timeout, {} ready fds, {} nval, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
+        "  [24/26] poll readiness      : {} (ring-3 probe exit {}, {} poll, {} blocked, {} timeout, {} ready fds, {} nval, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
         if passed { "PASS" } else { "FAIL" },
         status,
         poll_calls,
@@ -4701,7 +4912,7 @@ pub fn run_epoll_selftest() -> bool {
     let slot = match spawn_path_args("/bin/nano-cat", &[b"epoll"], 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [25/25] epoll readiness     : FAIL ({})", error);
+            println!("  [25/26] epoll readiness     : FAIL ({})", error);
             return false;
         }
     };
@@ -4751,7 +4962,7 @@ pub fn run_epoll_selftest() -> bool {
         && tmpfs_clean;
 
     println!(
-        "  [25/25] epoll readiness     : {} (ring-3 probe exit {}, {} create1, {} ctl, {} events, {} blocked, {} timeout, epolls {}/{} active, interests {}/{} active, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
+        "  [25/26] epoll readiness     : {} (ring-3 probe exit {}, {} create1, {} ctl, {} events, {} blocked, {} timeout, epolls {}/{} active, interests {}/{} active, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
         if passed { "PASS" } else { "FAIL" },
         status,
         create_calls,
@@ -4759,6 +4970,101 @@ pub fn run_epoll_selftest() -> bool {
         ready_events,
         epoll_blocked,
         epoll_timeouts,
+        active_epoll_count(),
+        MAX_EPOLLS,
+        active_epoll_entries(),
+        MAX_EPOLLS * MAX_EPOLL_ENTRIES,
+        MAX_PIPES,
+        fds_after.active_fds,
+        fds_after.active_descriptions,
+        peak,
+        MAX_DESCRIPTIONS,
+        if tmpfs_clean { "empty" } else { "not empty" },
+        if reclaimed { "reaped" } else { "not reclaimed" }
+    );
+    passed
+}
+
+/// Self-test 26: `SYS_SELECT` bitmap multiplexing and epoll edge/one-shot
+/// modes.  Runs `/bin/nano-cat select` in ring 3, exercising the 24-byte
+/// three-bitmap select ABI (nfds masking, validation, read/write/except
+/// readiness, EOF/HUP and broken-pipe ERR across sets, timeouts, blocked waits
+/// woken by a forked writer, mixed files) plus `EPOLLET` edge transitions and
+/// `EPOLLONESHOT` delivery/re-arming through `EPOLL_CTL_MOD`.
+pub fn run_select_selftest() -> bool {
+    let before = stats();
+    let fds_before = descriptor_state();
+    let slot = match spawn_path_args("/bin/nano-cat", &[b"select"], 0, false, 0) {
+        Ok(slot) => slot,
+        Err(error) => {
+            println!("  [26/26] select & epoll modes : FAIL ({})", error);
+            return false;
+        }
+    };
+    let joined = task::join(slot, 3000);
+    let info = task::info(slot);
+    let finished = info.map_or(false, |task| task.state == task::State::Finished);
+    let status = task::exit_code(slot);
+    let reclaimed = task::reap(slot);
+
+    let after = stats();
+    let fds_after = descriptor_state();
+    let select_calls = after.select_calls.wrapping_sub(before.select_calls);
+    let select_blocked = after.select_blocked.wrapping_sub(before.select_blocked);
+    let select_timeouts = after.select_timeouts.wrapping_sub(before.select_timeouts);
+    let select_ready_fds = after.select_ready_fds.wrapping_sub(before.select_ready_fds);
+    let epoll_create_calls = after
+        .epoll_create_calls
+        .wrapping_sub(before.epoll_create_calls);
+    let epoll_ctl_successes = after
+        .epoll_ctl_successes
+        .wrapping_sub(before.epoll_ctl_successes);
+    let epoll_ready_events = after
+        .epoll_ready_events
+        .wrapping_sub(before.epoll_ready_events);
+    let epoll_blocked = after.epoll_blocked.wrapping_sub(before.epoll_blocked);
+    let epoll_timeouts = after.epoll_timeouts.wrapping_sub(before.epoll_timeouts);
+    let tmpfs_clean = crate::tmpfs::count() == 0
+        && crate::tmpfs::total_bytes() == 0
+        && crate::tmpfs::unlinked_count() == 0
+        && crate::tmpfs::validate();
+    let peak = if fds_after.peak_descriptions > fds_before.peak_descriptions {
+        fds_after.peak_descriptions
+    } else {
+        fds_before.peak_descriptions
+    };
+    let passed = joined
+        && finished
+        && reclaimed
+        && status == 14
+        && select_calls == 19
+        && select_blocked == 2
+        && select_timeouts == 1
+        && select_ready_fds == 17
+        && epoll_create_calls == 1
+        && epoll_ctl_successes == 4
+        && epoll_ready_events == 6
+        && epoll_blocked == 0
+        && epoll_timeouts == 0
+        && active_epoll_count() == 0
+        && active_epoll_entries() == 0
+        && active_pipe_count() == 0
+        && fds_after.active_fds == 0
+        && fds_after.active_descriptions == 0
+        && peak >= 8
+        && tmpfs_clean;
+
+    println!(
+        "  [26/26] select & epoll modes : {} (ring-3 probe exit {}, {} select, {} blocked, {} timeout, {} ready bits, {} create1, {} ctl, {} epoll events, epolls {}/{} active, interests {}/{} active, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
+        if passed { "PASS" } else { "FAIL" },
+        status,
+        select_calls,
+        select_blocked,
+        select_timeouts,
+        select_ready_fds,
+        epoll_create_calls,
+        epoll_ctl_successes,
+        epoll_ready_events,
         active_epoll_count(),
         MAX_EPOLLS,
         active_epoll_entries(),
@@ -4991,7 +5297,7 @@ pub fn run_store_selftest() -> bool {
     if disk_present {
         let store_stats = crate::store::status();
         println!(
-            "  [20/25] persistent store     : {} (CRC32 {:#010x}, ATA {} sectors, slots {}, snapshots {}/{} B, verify ok, restore a/b ok, corrupt payload rejected, backup recovered, ring-3 probe exit {}, save {} load {} verify {} delete {} status {}, format denied, store {} save/{} load, tmpfs {})",
+            "  [20/26] persistent store     : {} (CRC32 {:#010x}, ATA {} sectors, slots {}, snapshots {}/{} B, verify ok, restore a/b ok, corrupt payload rejected, backup recovered, ring-3 probe exit {}, save {} load {} verify {} delete {} status {}, format denied, store {} save/{} load, tmpfs {})",
             if passed { "PASS" } else { "FAIL" },
             crc_vector,
             disk_sectors,
@@ -5010,7 +5316,7 @@ pub fn run_store_selftest() -> bool {
         );
     } else {
         println!(
-            "  [20/25] persistent store     : {} (CRC32 {:#010x}, no ATA disk: kernel ops skipped, ring-3 probe exit {}, save {} load {} verify {} delete {} status {}, format denied, tmpfs {})",
+            "  [20/26] persistent store     : {} (CRC32 {:#010x}, no ATA disk: kernel ops skipped, ring-3 probe exit {}, save {} load {} verify {} delete {} status {}, format denied, tmpfs {})",
             if passed { "PASS" } else { "FAIL" },
             crc_vector,
             probe_status,

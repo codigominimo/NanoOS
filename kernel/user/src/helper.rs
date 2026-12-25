@@ -103,7 +103,7 @@ pub extern "C" fn user_main(start: *const usize) -> ! {
     let startup = unsafe { Startup::from_stack(start) };
     let env_ok = startup.env_count() == 4
         && startup.env_get(b"OS") == Some(&b"Nano OS"[..])
-        && startup.env_get(b"VERSION") == Some(&b"0.22.0"[..])
+        && startup.env_get(b"VERSION") == Some(&b"0.23.0"[..])
         && startup.env_get(b"PATH") == Some(&b"/bin"[..])
         && startup.env_get(b"ARCH") == Some(expected_arch())
         && startup.env_get(b"MISSING").is_none();

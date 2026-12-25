@@ -456,7 +456,7 @@ fn check_startup(startup: &Startup) {
         "startup OS",
     );
     expect(
-        startup.env_get(b"VERSION") == Some(&b"0.22.0"[..]),
+        startup.env_get(b"VERSION") == Some(&b"0.23.0"[..]),
         "startup VERSION",
     );
     expect(
@@ -482,7 +482,7 @@ fn check_initrd() {
     expect(close(fd) == 0, "close /etc/motd");
     let length = count as usize;
     expect(
-        buffer[..length].starts_with(b"Nano OS 0.22.0 initrd"),
+        buffer[..length].starts_with(b"Nano OS 0.23.0 initrd"),
         "unexpected /etc/motd contents",
     );
 
@@ -2141,7 +2141,7 @@ fn check_epoll() {
             epfd as u64,
             EPOLL_CTL_ADD,
             read_fd,
-            Some(&EpollEvent::new(0x8000_0000, 0)),
+            Some(&EpollEvent::new(0x0002_0000, 0)),
         ) == -1,
         "epoll bad event mask rejected",
     );
@@ -2483,6 +2483,382 @@ fn check_epoll() {
     write_str("  [cat] epoll: create/ctl/wait, cookies and order, blocking fork wakeups, HUP/ERR, timeout and cleanup ok\r\n");
 }
 
+/// Phase 23 ring-3 probe: `SYS_SELECT` fd-set bitmap multiplexing over the
+/// same file/pipe readiness model, plus epoll `EPOLLET` and `EPOLLONESHOT`
+/// interest modes.  Exercises select argument validation, nfds masking,
+/// console/file/pipe readiness, full-pipe transitions, timeouts, blocking
+/// fork wakeups, EOF/HUP and broken-pipe ERR bits across sets, plus edge
+/// transitions and one-shot re-arming through `EPOLL_CTL_MOD`.
+fn check_select() {
+    let mut fds = [0u32; 2];
+    let mut one = [0u8; 1];
+    let mut buffer = [0u8; 8];
+    let mut events = [EpollEvent::new(0, 0); EPOLL_MAX_EVENTS];
+    let mut set = SelectSet::new();
+
+    // ---- argument validation and nfds masking ----
+    expect(
+        syscall3(SYS_SELECT, 0, 1, 0) == -1,
+        "select null block rejected",
+    );
+    expect(select(&mut set, SELECT_MAX_FDS + 1, 0) == -1, "select nfds above 64 rejected");
+    let mut wide = SelectSet {
+        readfds: u64::MAX,
+        writefds: u64::MAX,
+        exceptfds: u64::MAX,
+    };
+    expect(
+        select(&mut wide, 0, 0) == 0
+            && wide.readfds == 0
+            && wide.writefds == 0
+            && wide.exceptfds == 0,
+        "select zero nfds masks all bits",
+    );
+    let mut bad = SelectSet::new();
+    bad.readfds = 1;
+    expect(
+        select(&mut bad, 1, 0) == -1 && bad.readfds == 1,
+        "select invalid fd 0 rejected without writing",
+    );
+    bad.readfds = 1u64 << 9;
+    expect(select(&mut bad, 10, 0) == -1, "select unopened fd rejected");
+    let mut masked = SelectSet::new();
+    masked.readfds = (1u64 << 1) | (1u64 << 9);
+    expect(
+        select(&mut masked, 3, 0) == 0
+            && masked.readfds == 0
+            && masked.writefds == 0
+            && masked.exceptfds == 0,
+        "select ignores bits at or above nfds",
+    );
+    let mut console = SelectSet::new();
+    console.writefds = 1u64 << 1;
+    expect(
+        select(&mut console, 2, 0) == 1
+            && console.writefds == (1u64 << 1)
+            && console.readfds == 0
+            && console.exceptfds == 0,
+        "select console write ready",
+    );
+
+    // ---- pipes: immediate, full-ring transitions, timeout ----
+    expect(pipe_flags(0, &mut fds) == 0, "select pipe create");
+    let read_fd = fds[0] as u64;
+    let write_fd = fds[1] as u64;
+    expect(read_fd < 64 && write_fd < 64, "select pipe fd range");
+    let read_bit = 1u64 << (read_fd as u32);
+    let write_bit = 1u64 << (write_fd as u32);
+    set.clear();
+    set.readfds = read_bit;
+    set.writefds = write_bit;
+    expect(
+        select(&mut set, 64, 0) == 1
+            && set.readfds == 0
+            && set.writefds == write_bit
+            && set.exceptfds == 0,
+        "select immediate write ready only",
+    );
+    expect(write(write_fd, b"abc") == 3, "select pipe write abc");
+    set.clear();
+    set.readfds = read_bit;
+    set.writefds = write_bit;
+    expect(
+        select(&mut set, 64, 0) == 2
+            && set.readfds == read_bit
+            && set.writefds == write_bit
+            && set.exceptfds == 0,
+        "select read and write ready",
+    );
+    set.clear();
+    set.readfds = read_bit;
+    set.writefds = read_bit;
+    expect(
+        select(&mut set, 64, 0) == 1
+            && set.readfds == read_bit
+            && set.writefds == 0
+            && set.exceptfds == 0,
+        "select read end not writable",
+    );
+    expect(
+        read(read_fd, &mut buffer[..3]) == 3 && &buffer[..3] == b"abc",
+        "select drain abc",
+    );
+    set.clear();
+    set.readfds = read_bit;
+    set.writefds = read_bit;
+    expect(
+        select(&mut set, 64, 0) == 0
+            && set.readfds == 0
+            && set.writefds == 0
+            && set.exceptfds == 0,
+        "select empty read end has no write readiness",
+    );
+    let fill = [0x5Au8; 1024];
+    expect(write(write_fd, &fill) == 1024, "select fill pipe");
+    set.clear();
+    set.readfds = read_bit;
+    set.writefds = write_bit;
+    expect(
+        select(&mut set, 64, 0) == 1
+            && set.readfds == read_bit
+            && set.writefds == 0
+            && set.exceptfds == 0,
+        "select full pipe reports read only",
+    );
+    expect(read(read_fd, &mut one) == 1 && one[0] == 0x5A, "select read one byte");
+    set.clear();
+    set.readfds = read_bit;
+    set.writefds = write_bit;
+    expect(
+        select(&mut set, 64, 0) == 2
+            && set.readfds == read_bit
+            && set.writefds == write_bit,
+        "select freed space makes write ready",
+    );
+    let mut drain = [0u8; 1024];
+    expect(read(read_fd, &mut drain) == 1023, "select drain rest");
+    set.clear();
+    set.readfds = read_bit;
+    expect(
+        select(&mut set, 64, 30) == 0
+            && set.readfds == 0
+            && set.writefds == 0
+            && set.exceptfds == 0,
+        "select timeout returns zero",
+    );
+
+    // ---- blocking select woken by a forked writer, EOF/HUP ----
+    let pid = fork();
+    if pid == 0 {
+        if syscall3(SYS_SLEEP, 6, 0, 0) != 0 {
+            exit(41);
+        }
+        let wrote = write(write_fd, b"sel");
+        let _ = close(write_fd);
+        if wrote == 3 {
+            exit(42);
+        }
+        exit(41);
+    }
+    expect(pid > 0, "select wake fork");
+    expect(close(write_fd) == 0, "select parent close writer");
+    set.clear();
+    set.readfds = read_bit;
+    expect(
+        select(&mut set, 64, 1000) == 1
+            && set.readfds == read_bit
+            && set.writefds == 0
+            && set.exceptfds == 0,
+        "select blocks until child writes",
+    );
+    expect(wait_for_child(pid) == 42, "select wake child status");
+    expect(
+        read(read_fd, &mut buffer[..3]) == 3 && &buffer[..3] == b"sel",
+        "select drain sel",
+    );
+    set.clear();
+    set.readfds = read_bit;
+    set.exceptfds = read_bit;
+    expect(
+        select(&mut set, 64, 0) == 2
+            && set.readfds == read_bit
+            && set.writefds == 0
+            && set.exceptfds == read_bit,
+        "select EOF ready in read and except sets",
+    );
+    expect(close(read_fd) == 0, "select close read end");
+
+    // ---- broken pipe ERR across write and except sets ----
+    expect(pipe_flags(0, &mut fds) == 0, "select broken pipe create");
+    let read_fd = fds[0] as u64;
+    let write_fd = fds[1] as u64;
+    expect(close(read_fd) == 0, "select broken close reader");
+    let write_bit = 1u64 << (write_fd as u32);
+    set.clear();
+    set.writefds = write_bit;
+    set.exceptfds = write_bit;
+    expect(
+        select(&mut set, 64, 0) == 2
+            && set.readfds == 0
+            && set.writefds == write_bit
+            && set.exceptfds == write_bit,
+        "select broken pipe ready in write and except sets",
+    );
+    expect(close(write_fd) == 0, "select broken close writer");
+
+    // ---- mixed tmpfs/initrd files ----
+    let path = b"/select-file";
+    let file_fd = open(O_RDWR | O_CREAT | O_TRUNC, path);
+    expect(file_fd >= 3, "select tmpfs open");
+    expect(write(file_fd as u64, b"data") == 4, "select tmpfs write");
+    let initrd_fd = open(O_RDONLY, b"/etc/motd");
+    expect(initrd_fd >= 3, "select initrd open");
+    let file_bit = 1u64 << (file_fd as u32);
+    let initrd_bit = 1u64 << (initrd_fd as u32);
+    set.clear();
+    set.readfds = file_bit | initrd_bit;
+    set.writefds = file_bit;
+    expect(
+        select(&mut set, 64, 0) == 3
+            && set.readfds == (file_bit | initrd_bit)
+            && set.writefds == file_bit
+            && set.exceptfds == 0,
+        "select mixed tmpfs rw and initrd ro",
+    );
+    let wo_path = b"/select-wo";
+    let wo_fd = open(O_WRONLY | O_CREAT | O_TRUNC, wo_path);
+    expect(wo_fd >= 3, "select write-only open");
+    let wo_bit = 1u64 << (wo_fd as u32);
+    set.clear();
+    set.readfds = wo_bit;
+    set.writefds = wo_bit;
+    expect(
+        select(&mut set, 64, 0) == 1
+            && set.readfds == 0
+            && set.writefds == wo_bit
+            && set.exceptfds == 0,
+        "select write-only tmpfs not readable",
+    );
+    expect(
+        close(wo_fd as u64) == 0 && unlink(wo_path) == 0,
+        "select write-only cleanup",
+    );
+    expect(
+        close(file_fd as u64) == 0 && close(initrd_fd as u64) == 0,
+        "select mixed close",
+    );
+    expect(unlink(path) == 0, "select mixed unlink");
+
+    // ---- epoll edge-triggered and one-shot modes ----
+    let epfd = epoll_create1(0);
+    expect(epfd >= 3, "select probe epoll create");
+    expect(pipe_flags(0, &mut fds) == 0, "select probe epoll pipe");
+    let read_fd = fds[0] as u64;
+    let write_fd = fds[1] as u64;
+    expect(
+        epoll_ctl(
+            epfd as u64,
+            EPOLL_CTL_ADD,
+            write_fd,
+            Some(&EpollEvent::new(EPOLLOUT | EPOLLET, 0xE1)),
+        ) == 0,
+        "epoll et add",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 1
+            && events[0].events() == EPOLLOUT
+            && events[0].data() == 0xE1,
+        "epoll et reports initial edge",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 0,
+        "epoll et stays quiet while ready",
+    );
+    let fill = [0x33u8; 1024];
+    expect(write(write_fd, &fill) == 1024, "epoll et fill");
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 0,
+        "epoll et full pipe not ready",
+    );
+    expect(read(read_fd, &mut one) == 1, "epoll et read one");
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 1
+            && events[0].events() == EPOLLOUT
+            && events[0].data() == 0xE1,
+        "epoll et reports new edge after stall",
+    );
+    expect(read(read_fd, &mut drain) == 1023, "epoll et drain");
+    expect(
+        epoll_ctl(
+            epfd as u64,
+            EPOLL_CTL_MOD,
+            write_fd,
+            Some(&EpollEvent::new(EPOLLOUT | EPOLLONESHOT, 0xE2)),
+        ) == 0,
+        "epoll oneshot mod",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 1
+            && events[0].events() == EPOLLOUT
+            && events[0].data() == 0xE2,
+        "epoll oneshot first delivery",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 0,
+        "epoll oneshot disarmed",
+    );
+    expect(
+        epoll_ctl(
+            epfd as u64,
+            EPOLL_CTL_MOD,
+            write_fd,
+            Some(&EpollEvent::new(EPOLLOUT | EPOLLONESHOT, 0xE3)),
+        ) == 0,
+        "epoll oneshot rearm",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 1
+            && events[0].events() == EPOLLOUT
+            && events[0].data() == 0xE3,
+        "epoll oneshot rearmed delivery",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 0,
+        "epoll oneshot disarmed again",
+    );
+    expect(
+        epoll_ctl(
+            epfd as u64,
+            EPOLL_CTL_ADD,
+            read_fd,
+            Some(&EpollEvent::new(EPOLLIN | EPOLLET, 0xE4)),
+        ) == 0,
+        "epoll read et add",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 0,
+        "epoll read et idle",
+    );
+    expect(write(write_fd, b"edge") == 4, "epoll read et write");
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 1
+            && events[0].events() == EPOLLIN
+            && events[0].data() == 0xE4,
+        "epoll read et first edge",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 0,
+        "epoll read et quiet with data",
+    );
+    expect(read(read_fd, &mut drain[..1]) == 1, "epoll read et one byte");
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 0,
+        "epoll read et still quiet after partial read",
+    );
+    expect(read(read_fd, &mut drain[..3]) == 3, "epoll read et drain rest");
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 0,
+        "epoll read et clears after drain",
+    );
+    expect(write(write_fd, b"xy") == 2, "epoll read et write again");
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 1
+            && events[0].events() == EPOLLIN
+            && events[0].data() == 0xE4,
+        "epoll read et fresh edge",
+    );
+    expect(
+        epoll_wait(epfd as u64, &mut events, 0) == 0,
+        "epoll read et quiet again",
+    );
+    expect(
+        close(read_fd) == 0 && close(write_fd) == 0 && close(epfd as u64) == 0,
+        "select probe epoll close",
+    );
+
+    write_str("  [cat] select: bitmaps, masking, timeouts, blocking fork wakeups, EOF/ERR and epoll ET/ONESHOT modes ok\r\n");
+}
+
 fn check_spawnv() {
     let block = b"/bin/nano-helper\0run\0one\0two\0\0";
     let child = spawnv(block, 0);
@@ -2553,6 +2929,11 @@ pub extern "C" fn user_main(start: *const usize) -> ! {
             check_epoll();
             exit(13);
         }
+        if startup.argc() == 2 && startup.arg(1) == Some(&b"select"[..]) {
+            write_str("  [cat] startup: argc=2 argv=[/bin/nano-cat, select]\r\n");
+            check_select();
+            exit(14);
+        }
         expect(startup.argc() == 3, "process mode argc");
         expect(
             startup.arg(1) == Some(&b"procs"[..]),
@@ -2563,7 +2944,7 @@ pub extern "C" fn user_main(start: *const usize) -> ! {
             "process mode argv[2]",
         );
         write_str("  [cat] startup: argc=3 argv=[/bin/nano-cat, procs, alpha]\r\n");
-        write_str("  [cat] env: OS=Nano OS VERSION=0.22.0 PATH=/bin ARCH=");
+        write_str("  [cat] env: OS=Nano OS VERSION=0.23.0 PATH=/bin ARCH=");
         write_bytes(expected_arch());
         write_str("\r\n");
         check_allocator();

@@ -304,9 +304,9 @@ pub fn run(hooks: &Hooks) -> ! {
             }
             "selftest" => {
                 if (hooks.selftest)() {
-                    println!("PHASE22 SELFTEST PASS");
+                    println!("PHASE23 SELFTEST PASS");
                 } else {
-                    println!("PHASE22 SELFTEST FAIL");
+                    println!("PHASE23 SELFTEST FAIL");
                 }
             }
             "exit" | "quit" | "halt" => {

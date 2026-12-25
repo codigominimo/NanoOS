@@ -74,6 +74,7 @@ pub const SYS_POLL: u64 = 46;
 pub const SYS_EPOLL_CREATE1: u64 = 47;
 pub const SYS_EPOLL_CTL: u64 = 48;
 pub const SYS_EPOLL_WAIT: u64 = 49;
+pub const SYS_SELECT: u64 = 50;
 
 pub const F_GETFD: u64 = 1;
 pub const F_SETFD: u64 = 2;
@@ -99,7 +100,10 @@ pub const EPOLLIN: u32 = 0x001;
 pub const EPOLLOUT: u32 = 0x004;
 pub const EPOLLERR: u32 = 0x008;
 pub const EPOLLHUP: u32 = 0x010;
+pub const EPOLLONESHOT: u32 = 1 << 30;
+pub const EPOLLET: u32 = 1 << 31;
 pub const EPOLL_MAX_EVENTS: usize = 16;
+pub const SELECT_MAX_FDS: u32 = 64;
 
 /// One packed 12-byte `epoll_event` record matching the `SYS_EPOLL_*` ABI:
 /// `events` at offset 0 and the opaque `data` cookie at offset 4.
@@ -132,6 +136,32 @@ struct EpollWaitBlock {
     events: u64,
     maxevents: u32,
     timeout_ms: i32,
+}
+
+/// 24-byte packed fd-set block for `SYS_SELECT`: three `u64` bitmaps where
+/// bit `fd` (0..63) selects descriptor `fd`.  Ready bits replace the inputs.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SelectSet {
+    pub readfds: u64,
+    pub writefds: u64,
+    pub exceptfds: u64,
+}
+
+impl SelectSet {
+    pub const fn new() -> Self {
+        Self {
+            readfds: 0,
+            writefds: 0,
+            exceptfds: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.readfds = 0;
+        self.writefds = 0;
+        self.exceptfds = 0;
+    }
 }
 
 /// One 8-byte `pollfd` record matching the `SYS_POLL` ABI.
@@ -390,6 +420,20 @@ pub fn epoll_wait(epfd: u64, events: &mut [EpollEvent], timeout_ms: i32) -> i64 
         epfd,
         &block as *const EpollWaitBlock as u64,
         0,
+    )
+}
+
+/// Wait using `SYS_SELECT` over three 64-bit fd-set bitmaps.  `nfds` (0..64)
+/// bounds the descriptors examined; bits at or above it are ignored.  Bit
+/// `fd` corresponds to descriptor `fd` in each set.  Ready bits replace the
+/// input masks in `set` and the total number of ready bits is returned, `0`
+/// on timeout, or `-1` on invalid arguments or an invalid requested fd.
+pub fn select(set: &mut SelectSet, nfds: u32, timeout_ms: i32) -> i64 {
+    syscall3(
+        SYS_SELECT,
+        set as *mut SelectSet as u64,
+        nfds as u64,
+        timeout_ms as u64,
     )
 }
 

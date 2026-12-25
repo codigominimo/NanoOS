@@ -90,7 +90,7 @@ pub extern "C" fn user_main(start: *const usize) -> ! {
         || startup.arg(0) != Some(&b"/bin/nano-user"[..])
         || startup.env_count() != 4
         || startup.env_get(b"OS") != Some(&b"Nano OS"[..])
-        || startup.env_get(b"VERSION") != Some(&b"0.22.0"[..])
+        || startup.env_get(b"VERSION") != Some(&b"0.23.0"[..])
         || startup.env_get(b"PATH") != Some(&b"/bin"[..])
         || startup.env_get(b"ARCH") != Some(expected_arch())
         || startup.env_get(b"MISSING").is_some()
@@ -245,7 +245,7 @@ pub extern "C" fn user_main(start: *const usize) -> ! {
         syscall3(SYS_EXIT, 1, 0, 0);
     }
     let file_length = count as usize;
-    let prefix = b"Nano OS 0.22.0 initrd";
+    let prefix = b"Nano OS 0.23.0 initrd";
     if file_length < prefix.len() || !file_buffer[..file_length].starts_with(prefix) {
         write_str("  [user] unexpected /etc/motd contents\r\n");
         syscall3(SYS_EXIT, 1, 0, 0);

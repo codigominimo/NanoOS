@@ -7,7 +7,7 @@ pub fn print_banner(edition: &str, architecture: &str) {
     println!("============================================================");
     println!("  Nano OS {}", VERSION);
     println!("  {} / {}", edition, architecture);
-    println!("  Phase 22 - epoll readiness objects (epoll_create1/ctl/wait) over files and pipes with cookies and blocking wakeups");
+    println!("  Phase 23 - select fd-set bitmaps and epoll edge-triggered/one-shot modes");
     println!("============================================================");
     println!();
 }

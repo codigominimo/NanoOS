@@ -397,7 +397,7 @@ mod vga {
         }
         let passed = enabled && readback == expected;
         crate::println!(
-            "  [10/25] display console     : {} (VGA text 80x25, cell {})",
+            "  [10/26] display console     : {} (VGA text 80x25, cell {})",
             if passed { "PASS" } else { "FAIL" },
             if readback == expected { "ok" } else { "error" }
         );
@@ -617,7 +617,7 @@ pub fn run_serial_selftest() -> bool {
     let tx = tx_stats();
     let passed = received > 0 && dropped == 0 && tx.enabled && tx.sent_irq > 0 && tx.irqs > 0;
     crate::println!(
-        "  [11/25] serial console     : {} (COM1 115200 8N1, {} RX bytes, {} TX by IRQ4, {} THRE interrupts, {} pending)",
+        "  [11/26] serial console     : {} (COM1 115200 8N1, {} RX bytes, {} TX by IRQ4, {} THRE interrupts, {} pending)",
         if passed { "PASS" } else { "FAIL" },
         received,
         tx.sent_irq,
