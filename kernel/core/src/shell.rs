@@ -137,6 +137,7 @@ pub fn run(hooks: &Hooks) -> ! {
             "hw" => crate::modules::print_hardware(),
             "modules" => crate::modules::print_modules(),
             "module" => crate::modules::command(words),
+            "install" => crate::installer::command(words),
             "store" if !crate::modules::active("core.store") => {
                 println!("  Store       : module core.store is not active (see 'modules')");
             }
@@ -310,9 +311,9 @@ pub fn run(hooks: &Hooks) -> ! {
             }
             "selftest" => {
                 if (hooks.selftest)() {
-                    println!("PHASE25 SELFTEST PASS");
+                    println!("PHASE26 SELFTEST PASS");
                 } else {
-                    println!("PHASE25 SELFTEST FAIL");
+                    println!("PHASE26 SELFTEST FAIL");
                 }
             }
             "exit" | "quit" | "halt" => {
@@ -332,6 +333,7 @@ fn print_help() {
     println!("  hw        detected PCI and platform devices and their drivers");
     println!("  modules   module catalog with installed and active state");
     println!("  module    'module info|install|remove|start|stop NAME'");
+    println!("  install   'install disk erase' from the installer medium");
     println!("  mem       physical memory map totals");
     println!("  frames    frame allocator statistics");
     println!("  paging    page-table mode and active address space");

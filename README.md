@@ -4,11 +4,15 @@ Nano OS is a bare-metal operating system written in Rust. It does not use
 Linux, libc, an interpreter, or a hosted runtime: each kernel is a `no_std`
 ELF image booted directly by firmware through a small bootloader.
 
-**Current milestone: Phase 25 - PCI hardware detection, versioned module
+**Current milestone: Phase 26 - disk installer (`NanoOS-Installer.iso`,
+`install disk erase`), UEFI boot from the installed disk and a persisted module
+selection, tested in QEMU.** See [docs/phase26-report.md](docs/phase26-report.md).
+
+**Phase 25 - PCI hardware detection, versioned module
 manifests (`nmod 1`), dependency resolution and the first macromodule,
 `desktop`, tested in QEMU.** The kernel selects modules from the detected
 hardware; `hw`, `modules` and `module info|install|remove|start|stop` manage
-them. The selection lives in memory only and all module code is still linked
+them. Without an installed disk the selection lives in memory only; all module code is still linked
 into the kernel image. See [docs/phase25-report.md](docs/phase25-report.md)
 and [docs/architecture.md](docs/architecture.md).
 
@@ -1599,7 +1603,7 @@ Additional measured results from the fresh Phase 24 logs:
   `docs/phase23-report.md`, `docs/phase24-report.md` and earlier reports for
   consolidated limitation lists.
 
-## Recommended next task: Phase 26
+## Recommended next task: Phase 27
 
 The module roadmap (installer, signed packages, updates) is in
 [docs/architecture.md](docs/architecture.md). Kernel work that is also open:

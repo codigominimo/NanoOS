@@ -16,13 +16,16 @@ nano-image-builder - build Nano OS El Torito ISO images
 
 Usage:
   nano-image-builder --output <file.iso> --root <dir> --bios-boot <limine-bios-cd.bin>
-                     [--efi-root <dir>] [--volume-id <id>]
+                     [--efi-root <dir>] [--efi-sectors <n>] [--efi-image-out <path>]
+                     [--volume-id <id>]
 
 Options:
   --output <path>       Output ISO path.
   --root <dir>          Flat directory containing ISO root files (kernel, limine.conf).
   --bios-boot <path>    limine-bios-cd.bin from the Limine binary release.
   --efi-root <dir>      Directory packed into a FAT16 El Torito EFI image.
+  --efi-sectors <n>     Size of the FAT16 image in 512-byte sectors (default: 16384).
+  --efi-image-out <p>   Also write the FAT16 image to this file.
   --volume-id <id>      ISO volume identifier (default: NANO_OS).
   -h, --help            Show this help.
 ";
@@ -32,6 +35,8 @@ struct Args {
     root: PathBuf,
     bios_boot: PathBuf,
     efi_root: Option<PathBuf>,
+    efi_sectors: usize,
+    efi_image_out: Option<PathBuf>,
     volume_id: String,
 }
 
@@ -40,6 +45,8 @@ fn parse_args() -> Result<Args, String> {
     let mut root = None;
     let mut bios_boot = None;
     let mut efi_root = None;
+    let mut efi_sectors = fat16::DEFAULT_SECTORS;
+    let mut efi_image_out = None;
     let mut volume_id = String::from("NANO_OS");
 
     let mut args = std::env::args().skip(1);
@@ -55,6 +62,14 @@ fn parse_args() -> Result<Args, String> {
                 bios_boot = Some(PathBuf::from(expect_value(&mut args, "--bios-boot")?))
             }
             "--efi-root" => efi_root = Some(PathBuf::from(expect_value(&mut args, "--efi-root")?)),
+            "--efi-sectors" => {
+                efi_sectors = expect_value(&mut args, "--efi-sectors")?
+                    .parse()
+                    .map_err(|_| "--efi-sectors needs a number")?
+            }
+            "--efi-image-out" => {
+                efi_image_out = Some(PathBuf::from(expect_value(&mut args, "--efi-image-out")?))
+            }
             "--volume-id" => volume_id = expect_value(&mut args, "--volume-id")?,
             other => return Err(format!("unknown argument '{}'", other)),
         }
@@ -65,6 +80,8 @@ fn parse_args() -> Result<Args, String> {
         root: root.ok_or("missing --root")?,
         bios_boot: bios_boot.ok_or("missing --bios-boot")?,
         efi_root,
+        efi_sectors,
+        efi_image_out,
         volume_id,
     })
 }
@@ -162,10 +179,15 @@ fn run() -> Result<(), String> {
             if files.is_empty() {
                 return Err(format!("EFI root '{}' is empty", path.display()));
             }
-            Some(fat16::build(&files, "NANO_OS")?)
+            Some(fat16::build(&files, "NANO_OS", args.efi_sectors)?)
         }
         None => None,
     };
+
+    if let (Some(path), Some(image)) = (&args.efi_image_out, &efi_image) {
+        fs::write(path, image)
+            .map_err(|error| format!("cannot write '{}': {}", path.display(), error))?;
+    }
 
     let options = iso9660::IsoOptions {
         volume_id: &args.volume_id,

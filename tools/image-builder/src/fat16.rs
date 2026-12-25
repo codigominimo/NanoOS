@@ -5,7 +5,8 @@
 //! image with 1 KiB clusters and VFAT long names for `limine.conf`.
 
 const SECTOR_SIZE: usize = 512;
-const TOTAL_SECTORS: usize = 16 * 1024; // 8 MiB
+/// Size of the normal image; also the installed system partition (8 MiB).
+pub const DEFAULT_SECTORS: usize = 16 * 1024;
 const SECTORS_PER_CLUSTER: usize = 2; // 1 KiB clusters
 const RESERVED_SECTORS: usize = 1;
 const NUM_FATS: usize = 2;
@@ -298,22 +299,24 @@ struct FatImage {
     data_start_sector: usize,
     sectors_per_fat: usize,
     cluster_count: usize,
+    total_sectors: usize,
 }
 
 impl FatImage {
-    fn new() -> Self {
+    fn new(total_sectors: usize) -> Self {
         let estimated_clusters =
-            (TOTAL_SECTORS - RESERVED_SECTORS - ROOT_DIR_SECTORS) / SECTORS_PER_CLUSTER;
+            (total_sectors - RESERVED_SECTORS - ROOT_DIR_SECTORS) / SECTORS_PER_CLUSTER;
         let fat_bytes = (estimated_clusters + 2) * 2;
         let sectors_per_fat = fat_bytes.div_ceil(SECTOR_SIZE);
         let data_start_sector = RESERVED_SECTORS + NUM_FATS * sectors_per_fat + ROOT_DIR_SECTORS;
-        let cluster_count = (TOTAL_SECTORS - data_start_sector) / SECTORS_PER_CLUSTER;
+        let cluster_count = (total_sectors - data_start_sector) / SECTORS_PER_CLUSTER;
         let mut fat = vec![0u16; cluster_count + 2];
         fat[0] = 0xFFF8;
         fat[1] = 0xFFFF;
 
         Self {
-            image: vec![0u8; TOTAL_SECTORS * SECTOR_SIZE],
+            image: vec![0u8; total_sectors * SECTOR_SIZE],
+            total_sectors,
             fat,
             next_cluster: 2,
             data_start_sector,
@@ -362,6 +365,7 @@ impl FatImage {
     }
 
     fn write_boot_sector(&mut self, volume_label: &str) {
+        let total_sectors = self.total_sectors as u16;
         let sector = &mut self.image[0..SECTOR_SIZE];
         sector[0] = 0xEB;
         sector[1] = 0x3C;
@@ -372,7 +376,7 @@ impl FatImage {
         sector[14..16].copy_from_slice(&(RESERVED_SECTORS as u16).to_le_bytes());
         sector[16] = NUM_FATS as u8;
         sector[17..19].copy_from_slice(&(ROOT_ENTRIES as u16).to_le_bytes());
-        sector[19..21].copy_from_slice(&(TOTAL_SECTORS as u16).to_le_bytes());
+        sector[19..21].copy_from_slice(&total_sectors.to_le_bytes());
         sector[21] = 0xF8;
         sector[22..24].copy_from_slice(&(self.sectors_per_fat as u16).to_le_bytes());
         sector[24..26].copy_from_slice(&32u16.to_le_bytes());
@@ -485,14 +489,22 @@ fn allocate_tree(image: &mut FatImage, node: &mut Node, parent_cluster: u16, is_
 
 /// Build the FAT16 image from a flat list of paths (for example
 /// `EFI/BOOT/BOOTX64.EFI`).
-pub fn build(files: &[FatInputFile], volume_label: &str) -> Result<Vec<u8>, String> {
+pub fn build(
+    files: &[FatInputFile],
+    volume_label: &str,
+    total_sectors: usize,
+) -> Result<Vec<u8>, String> {
     let mut root = Node::directory("");
     for file in files {
         insert_path(&mut root, &file.path, file.data.clone())?;
     }
     assign_names(&mut root)?;
 
-    let mut image = FatImage::new();
+    // Keeps the cluster count inside the FAT16 range.
+    if !(DEFAULT_SECTORS..=usize::from(u16::MAX)).contains(&total_sectors) {
+        return Err(format!("unsupported FAT16 size: {} sectors", total_sectors));
+    }
+    let mut image = FatImage::new(total_sectors);
     image.write_boot_sector(volume_label);
     allocate_tree(&mut image, &mut root, 0, true)?;
     image.write_fat();
@@ -550,8 +562,8 @@ mod tests {
                 data: vec![0x7F, b'E', b'L', b'F'],
             },
         ];
-        let image = build(&files, "NANO_OS").unwrap();
-        assert_eq!(image.len(), TOTAL_SECTORS * SECTOR_SIZE);
+        let image = build(&files, "NANO_OS", DEFAULT_SECTORS).unwrap();
+        assert_eq!(image.len(), DEFAULT_SECTORS * SECTOR_SIZE);
         assert_eq!(&image[510..512], &[0x55, 0xAA]);
         assert_eq!(&image[54..62], b"FAT16   ");
     }

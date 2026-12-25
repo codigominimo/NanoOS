@@ -27,6 +27,7 @@ Los macromódulos del perfil se eligen en la línea de órdenes del kernel:
 | Contrato | Versión | Dónde |
 | --- | --- | --- |
 | Manifiesto de módulo | `nmod 1` | `kernel/module/src/manifest.rs` |
+| Disco instalado | MBR + ESP + datos; selección `NANOCFG1` | `kernel/module/src/layout.rs` |
 | Capacidades | `interfaz@versión` (`block@1`, `input@1`) | manifiestos |
 | Módulos | `nombre>=x.y.z`, compatible dentro de la misma versión mayor | manifiestos |
 | Llamadas al sistema | números 1 a 54, por `int 0x80`; **sin número de versión todavía** | `kernel/core/src/user.rs` |
@@ -69,7 +70,7 @@ poll/epoll/select) tienen su informe en `docs/`.
 | Fase | Objetivo | Criterio de aceptación |
 | --- | --- | --- |
 | 25 (hecha) | Detección PCI, manifiestos, resolución, macromódulo `desktop` | `scripts/test.ps1` |
-| 26 | Instalador mínimo: particiones, copiar Base+Core a disco, persistir la selección de módulos | Arrancar desde disco sin la ISO y conservar la selección |
+| 26 (hecha, solo UEFI) | Instalador mínimo: particiones, copiar Base+Core a disco, persistir la selección de módulos | Arrancar desde disco sin la ISO y conservar la selección |
 | 27 | Paquetes locales firmados y cargador de módulos con ABI versionada | Un módulo ausente de la imagen se instala, se verifica y se ejecuta; uno alterado se rechaza |
 | 28 | Actualización atómica y recuperación | Cortar la actualización y arrancar la versión anterior |
 | 29 | AHCI y virtio (bloque y red) | Persistencia en q35 sin IDE |

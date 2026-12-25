@@ -108,12 +108,28 @@ try {
     & $imageBuilder --output $legacyIso --root $legacyIsoRoot --bios-boot $biosBoot --volume-id NANO_OS_LEGACY
     if ($LASTEXITCODE -ne 0) { throw "legacy image builder failed" }
 
-    & $imageBuilder --output $modernIso --root $modernIsoRoot --efi-root $modernEfiRoot --bios-boot $biosBoot --volume-id NANO_OS_MODERN
+    $espImage = Join-Path $buildRoot "modern\NANOESP.IMG"
+    & $imageBuilder --output $modernIso --root $modernIsoRoot --efi-root $modernEfiRoot --efi-image-out $espImage --bios-boot $biosBoot --volume-id NANO_OS_MODERN
     if ($LASTEXITCODE -ne 0) { throw "modern image builder failed" }
+
+    # Installer: the modern system plus the system partition as a boot module.
+    $installerIsoRoot = Join-Path $buildRoot "installer\iso"
+    $installerEfiRoot = Join-Path $buildRoot "installer\efi"
+    Remove-Item -Recurse -Force $installerIsoRoot, $installerEfiRoot -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $installerIsoRoot | Out-Null
+    Copy-Item (Join-Path $modernIsoRoot "*") $installerIsoRoot
+    Copy-Item -Recurse $modernEfiRoot $installerEfiRoot
+    foreach ($dir in @($installerIsoRoot, $installerEfiRoot)) {
+        Copy-Item (Join-Path $Root "boot\installer\limine.conf") (Join-Path $dir "LIMINE.CONF")
+        Copy-Item $espImage (Join-Path $dir "NANOESP.IMG")
+    }
+    $installerIso = Join-Path $distRoot "NanoOS-Installer.iso"
+    & $imageBuilder --output $installerIso --root $installerIsoRoot --efi-root $installerEfiRoot --efi-sectors 32768 --bios-boot $biosBoot --volume-id NANO_OS_INSTALL
+    if ($LASTEXITCODE -ne 0) { throw "installer image builder failed" }
 
     Write-Host ""
     Write-Host "=== Build complete ==="
-    Get-Item $legacyIso, $modernIso | ForEach-Object {
+    Get-Item $legacyIso, $modernIso, $installerIso | ForEach-Object {
         Write-Host ("  {0,-24} {1,10:N0} bytes" -f $_.Name, $_.Length)
     }
     Write-Host ""

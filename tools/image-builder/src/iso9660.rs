@@ -388,7 +388,11 @@ pub fn build(files: &[RootFile], options: &IsoOptions<'_>) -> Result<Vec<u8>, St
         .copy_from_slice(&path_m);
 
     // Boot catalog and boot images.
-    let catalog = build_boot_catalog(bios_lba, efi.map(|(lba, sectors, _)| (lba, sectors)));
+    // The EFI entry counts 512-byte sectors; firmware limits the volume to it.
+    let catalog = build_boot_catalog(
+        bios_lba,
+        efi.map(|(lba, _, boot)| (lba, (boot.len() / 512) as u32)),
+    );
     image[BOOT_CATALOG_LBA as usize * SECTOR..(BOOT_CATALOG_LBA as usize + 1) * SECTOR]
         .copy_from_slice(&catalog);
 
