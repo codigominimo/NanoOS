@@ -456,7 +456,7 @@ fn check_startup(startup: &Startup) {
         "startup OS",
     );
     expect(
-        startup.env_get(b"VERSION") == Some(&b"0.23.0"[..]),
+        startup.env_get(b"VERSION") == Some(&b"0.24.0"[..]),
         "startup VERSION",
     );
     expect(
@@ -482,7 +482,7 @@ fn check_initrd() {
     expect(close(fd) == 0, "close /etc/motd");
     let length = count as usize;
     expect(
-        buffer[..length].starts_with(b"Nano OS 0.23.0 initrd"),
+        buffer[..length].starts_with(b"Nano OS 0.24.0 initrd"),
         "unexpected /etc/motd contents",
     );
 
@@ -2859,6 +2859,489 @@ fn check_select() {
     write_str("  [cat] select: bitmaps, masking, timeouts, blocking fork wakeups, EOF/ERR and epoll ET/ONESHOT modes ok\r\n");
 }
 
+/// Phase 24 ring-3 probe: blocking full-buffer pipe writes across ring wraps,
+/// Linux-flag pipe2, nonblocking partial writes, O_NONBLOCK open flags, per-pipe
+/// 1024..4096-byte ring resizing that preserves wrapped data, POLLRDHUP and
+/// EPOLLRDHUP readiness, shared epoll interest pools, and distinct
+/// pselect/ppoll/epoll_pwait entry points.
+fn check_io_blocking() {
+    let mut fds = [0u32; 2];
+    expect(pipe_flags(0, &mut fds) == 0, "io blocking pipe create");
+    let read_fd = fds[0] as u64;
+    let write_fd = fds[1] as u64;
+    let mut tmp = [0u8; 1024];
+
+    // Leave 256 bytes at the head, then fill the 1024-byte ring so a
+    // subsequent 2048-byte write starts with no free space and must sleep.
+    tmp[..512].fill(0xA5);
+    expect(write(write_fd, &tmp[..512]) == 512, "io blocking prefill");
+    expect(
+        read(read_fd, &mut tmp[..256]) == 256 && tmp[..256].iter().all(|&b| b == 0xA5),
+        "io blocking partial drain",
+    );
+    tmp[..768].fill(0x3C);
+    expect(write(write_fd, &tmp[..768]) == 768, "io blocking fill ring");
+
+    let mut big = [0u8; 2048];
+    big[..1024].fill(0x5A);
+    big[1024..].fill(0xC3);
+    let pid = fork();
+    if pid == 0 {
+        if syscall3(SYS_SLEEP, 6, 0, 0) != 0 {
+            exit(41);
+        }
+        let mut child_buf = [0u8; 1024];
+        if read(read_fd, &mut child_buf) != 1024 {
+            exit(41);
+        }
+        if !child_buf[..256].iter().all(|&b| b == 0xA5)
+            || !child_buf[256..].iter().all(|&b| b == 0x3C)
+        {
+            exit(41);
+        }
+        if syscall3(SYS_SLEEP, 6, 0, 0) != 0 {
+            exit(41);
+        }
+        if read(read_fd, &mut child_buf) != 1024
+            || !child_buf.iter().all(|&b| b == 0x5A)
+        {
+            exit(41);
+        }
+        exit(42);
+    }
+    expect(pid > 0, "io blocking fork");
+    expect(
+        write(write_fd, &big) == 2048,
+        "io blocking write transfers full buffer",
+    );
+    expect(wait_for_child(pid) == 42, "io blocking child status");
+    let mut rest = [0u8; 1024];
+    expect(
+        read(read_fd, &mut rest) == 1024 && rest.iter().all(|&b| b == 0xC3),
+        "io blocking final chunk preserved",
+    );
+    expect(
+        close(read_fd) == 0 && close(write_fd) == 0,
+        "io blocking close",
+    );
+}
+
+/// Phase 24 epoll pool probe: fill 32 interests in one instance (and the
+/// shared 128-node pool across four instances), reject overflow, verify
+/// registration order, then delete one kept interest to make a free node usable
+/// by a fifth instance before tearing everything down.
+fn check_io_pool() {
+    let path = b"/io-pool-file";
+    let seed = open(O_RDWR | O_CREAT | O_TRUNC, path);
+    expect(seed >= 3, "io pool seed open");
+    expect(close(seed as u64) == 0, "io pool seed close");
+
+    let ep1 = epoll_create1(0);
+    let ep2 = epoll_create1(0);
+    let ep3 = epoll_create1(0);
+    let ep4 = epoll_create1(0);
+    expect(
+        ep1 >= 3 && ep2 >= 3 && ep3 >= 3 && ep4 >= 3,
+        "io pool epoll creates",
+    );
+    let mut events = [EpollEvent::new(0, 0); EPOLL_MAX_EVENTS];
+    let instances = [ep1, ep2, ep3, ep4];
+
+    // 31 shared target descriptions are each registered in all four epoll
+    // instances, so the shared 128-node pool reaches capacity without
+    // exceeding the 64-description system limit (31 targets + 4 epolls).
+    for index in 0..31u64 {
+        let fd = open(O_RDONLY, path);
+        expect(fd >= 3, "io pool shared target open");
+        let mut which = 0usize;
+        while which < instances.len() {
+            let cookie = ((which as u64) + 1) * 0x1000 + index;
+            expect(
+                epoll_ctl(
+                    instances[which] as u64,
+                    EPOLL_CTL_ADD,
+                    fd as u64,
+                    Some(&EpollEvent::new(EPOLLIN, cookie)),
+                ) == 0,
+                "io pool shared add",
+            );
+            which += 1;
+        }
+        expect(close(fd as u64) == 0, "io pool shared target close");
+    }
+    let kept = open(O_RDONLY, path);
+    expect(kept >= 3, "io pool kept open");
+    let mut which = 0usize;
+    while which < instances.len() {
+        let cookie = ((which as u64) + 1) * 0x1000 + 0x1F;
+        expect(
+            epoll_ctl(
+                instances[which] as u64,
+                EPOLL_CTL_ADD,
+                kept as u64,
+                Some(&EpollEvent::new(EPOLLIN, cookie)),
+            ) == 0,
+            "io pool add 32nd shared interest",
+        );
+        which += 1;
+    }
+    let overflow = open(O_RDONLY, path);
+    expect(overflow >= 3, "io pool overflow open");
+    expect(
+        epoll_ctl(
+            ep1 as u64,
+            EPOLL_CTL_ADD,
+            overflow as u64,
+            Some(&EpollEvent::new(EPOLLIN, 0xDEAD)),
+        ) == -1,
+        "io pool per-instance cap rejects 33rd interest",
+    );
+    expect(close(overflow as u64) == 0, "io pool overflow close");
+
+    expect(
+        epoll_wait(ep1 as u64, &mut events, 0) == EPOLL_MAX_EVENTS as i64,
+        "io pool wait returns maxevents",
+    );
+    let mut index = 0usize;
+    while index < EPOLL_MAX_EVENTS {
+        expect(
+            events[index].events() == EPOLLIN
+                && events[index].data() == 0x1000 + index as u64,
+            "io pool registration order",
+        );
+        index += 1;
+    }
+
+    let ep5 = epoll_create1(0);
+    expect(ep5 >= 3, "io pool fifth epoll create");
+    let blocked_fd = open(O_RDONLY, path);
+    expect(blocked_fd >= 3, "io pool blocked open");
+    expect(
+        epoll_ctl(
+            ep5 as u64,
+            EPOLL_CTL_ADD,
+            blocked_fd as u64,
+            Some(&EpollEvent::new(EPOLLIN, 0x5001)),
+        ) == -1,
+        "io pool shared 128-node pool exhaustion",
+    );
+    expect(
+        epoll_ctl(ep1 as u64, EPOLL_CTL_DEL, kept as u64, None) == 0,
+        "io pool delete frees node",
+    );
+    expect(
+        epoll_ctl(
+            ep5 as u64,
+            EPOLL_CTL_ADD,
+            blocked_fd as u64,
+            Some(&EpollEvent::new(EPOLLIN, 0x5002)),
+        ) == 0,
+        "io pool freed node reusable",
+    );
+    expect(
+        epoll_wait(ep5 as u64, &mut events, 0) == 1
+            && events[0].events() == EPOLLIN
+            && events[0].data() == 0x5002,
+        "io pool fifth instance ready event",
+    );
+    expect(
+        close(blocked_fd as u64) == 0 && close(kept as u64) == 0,
+        "io pool target close",
+    );
+    expect(
+        close(ep5 as u64) == 0
+            && close(ep1 as u64) == 0
+            && close(ep2 as u64) == 0
+            && close(ep3 as u64) == 0
+            && close(ep4 as u64) == 0,
+        "io pool epoll cleanup",
+    );
+    expect(unlink(path) == 0, "io pool unlink");
+}
+
+fn check_io() {
+    let mut fds = [0u32; 2];
+    let mut buffer = [0u8; 1024];
+    let path = b"/io-file";
+
+    // ---- Linux-flag pipe2, validation, nonblocking partial writes ----
+    expect(pipe2(1, &mut fds) == -1, "io pipe2 low flag rejected");
+    expect(pipe2(0x10, &mut fds) == -1, "io pipe2 unknown flag rejected");
+    expect(
+        syscall3(SYS_PIPE2, PIPE2_CLOEXEC, 0, 0) == -1,
+        "io pipe2 null output rejected",
+    );
+    expect(pipe2(0, &mut fds) == 0, "io pipe2 plain create");
+    let plain_r = fds[0] as u64;
+    let plain_w = fds[1] as u64;
+    expect(
+        fcntl(plain_r, F_GETFD, 0) == 0
+            && fcntl(plain_w, F_GETFD, 0) == 0
+            && (fcntl(plain_r, F_GETFL, 0) & O_NONBLOCK as i64) == 0
+            && (fcntl(plain_w, F_GETFL, 0) & O_NONBLOCK as i64) == 0,
+        "io pipe2 plain flags clear",
+    );
+    expect(close(plain_r) == 0 && close(plain_w) == 0, "io pipe2 plain close");
+
+    expect(
+        pipe2(PIPE2_CLOEXEC | PIPE2_NONBLOCK, &mut fds) == 0,
+        "io pipe2 cloexec nonblock create",
+    );
+    let nb_r = fds[0] as u64;
+    let nb_w = fds[1] as u64;
+    expect(
+        fcntl(nb_r, F_GETFD, 0) == FD_CLOEXEC as i64
+            && fcntl(nb_w, F_GETFD, 0) == FD_CLOEXEC as i64,
+        "io pipe2 cloexec descriptors",
+    );
+    expect(
+        (fcntl(nb_r, F_GETFL, 0) & O_NONBLOCK as i64) != 0
+            && (fcntl(nb_w, F_GETFL, 0) & O_NONBLOCK as i64) != 0,
+        "io pipe2 nonblock descriptions",
+    );
+    let first = [0x11u8; 700];
+    let second = [0x22u8; 700];
+    expect(write(nb_w, &first) == 700, "io nb write 700");
+    expect(write(nb_w, &second) == 324, "io nb partial write 324");
+    expect(write(nb_w, &second) == -1, "io nb full write returns -1");
+    expect(read(nb_r, &mut buffer) == 1024, "io nb read full ring");
+    expect(
+        buffer[..700].iter().all(|&b| b == 0x11)
+            && buffer[700..].iter().all(|&b| b == 0x22),
+        "io nb partial bytes ordered",
+    );
+    expect(close(nb_r) == 0 && close(nb_w) == 0, "io nb close");
+
+    // ---- O_NONBLOCK in open flags is accepted and reported by F_GETFL ----
+    let file_fd = open(O_RDWR | O_CREAT | O_TRUNC | O_NONBLOCK, path);
+    expect(file_fd >= 3, "io nonblock open tmpfs");
+    let flags = fcntl(file_fd as u64, F_GETFL, 0);
+    expect(
+        (flags & O_NONBLOCK as i64) != 0 && (flags & 3) == O_RDWR as i64,
+        "io nonblock open flags reported",
+    );
+    expect(write(file_fd as u64, b"nb") == 2, "io nonblock write");
+    expect(close(file_fd as u64) == 0, "io nonblock tmpfs close");
+    let read_fd = open(O_RDONLY | O_NONBLOCK, path);
+    expect(read_fd >= 3, "io nonblock reopen");
+    expect(
+        (fcntl(read_fd as u64, F_GETFL, 0) & O_NONBLOCK as i64) != 0,
+        "io nonblock reopen flags",
+    );
+    expect(
+        read(read_fd as u64, &mut buffer[..2]) == 2 && &buffer[..2] == b"nb",
+        "io nonblock file read",
+    );
+    expect(close(read_fd as u64) == 0, "io nonblock read close");
+    let initrd_fd = open(O_RDONLY | O_NONBLOCK, b"/etc/motd");
+    expect(initrd_fd >= 3, "io nonblock initrd open");
+    expect(
+        (fcntl(initrd_fd as u64, F_GETFL, 0) & O_NONBLOCK as i64) != 0,
+        "io nonblock initrd flags",
+    );
+    expect(
+        read(initrd_fd as u64, &mut buffer[..8]) == 8 && &buffer[..8] == b"Nano OS ",
+        "io nonblock initrd read",
+    );
+    expect(close(initrd_fd as u64) == 0, "io nonblock initrd close");
+
+    // ---- per-pipe rings: default, resize, wrap preservation, validation ----
+    expect(pipe_flags(0, &mut fds) == 0, "io size pipe create");
+    let sr = fds[0] as u64;
+    let sw = fds[1] as u64;
+    expect(
+        fcntl(sr, F_GETPIPE_SZ, 0) == 1024 && fcntl(sw, F_GETPIPE_SZ, 0) == 1024,
+        "io default pipe size 1024",
+    );
+    expect(
+        fcntl(sr, F_SETPIPE_SZ, 0) == -1
+            && fcntl(sr, F_SETPIPE_SZ, 1023) == -1
+            && fcntl(sr, F_SETPIPE_SZ, 4097) == -1,
+        "io out of range pipe size rejected",
+    );
+    let size_file = open(O_RDONLY, path);
+    expect(size_file >= 3, "io size probe file open");
+    expect(
+        fcntl(size_file as u64, F_GETPIPE_SZ, 0) == -1
+            && fcntl(size_file as u64, F_SETPIPE_SZ, 2048) == -1,
+        "io pipe size commands reject non-pipe",
+    );
+    expect(close(size_file as u64) == 0, "io size probe file close");
+
+    // Put 900 bytes logically in the default ring spanning its wrap point.
+    for index in 0..800 {
+        buffer[index] = (index % 251) as u8;
+    }
+    expect(write(sw, &buffer[..800]) == 800, "io wrap write 800");
+    for index in 0..600 {
+        buffer[index] = (index % 251) as u8;
+    }
+    expect(read(sr, &mut buffer[..600]) == 600, "io wrap read 600");
+    expect(
+        buffer[..600]
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| b == (i % 251) as u8),
+        "io wrap first pattern",
+    );
+    for index in 0..700 {
+        buffer[index] = ((index * 3 + 7) % 251) as u8;
+    }
+    expect(write(sw, &buffer[..700]) == 700, "io wrap write 700");
+    expect(fcntl(sw, F_SETPIPE_SZ, 1500) == 2048, "io resize rounds up");
+    expect(fcntl(sr, F_GETPIPE_SZ, 0) == 2048, "io resized size shared");
+    expect(
+        read(sr, &mut buffer[..900]) == 900,
+        "io read wrapped preserved bytes",
+    );
+    for index in 0..200 {
+        expect(
+            buffer[index] == ((600 + index) % 251) as u8,
+            "io resized first segment",
+        );
+    }
+    for index in 0..700 {
+        expect(
+            buffer[200 + index] == ((index * 3 + 7) % 251) as u8,
+            "io resized second segment",
+        );
+    }
+
+    buffer.fill(0x66);
+    expect(write(sw, &buffer[..1024]) == 1024, "io fill 1024");
+    expect(write(sw, &buffer[..476]) == 476, "io fill 476");
+    expect(
+        fcntl(sr, F_SETPIPE_SZ, 1024) == -1,
+        "io shrink below buffered length rejected",
+    );
+    expect(fcntl(sr, F_GETPIPE_SZ, 0) == 2048, "io failed shrink keeps size");
+    expect(read(sr, &mut buffer[..1024]) == 1024, "io drain 1024");
+    expect(read(sr, &mut buffer[..476]) == 476, "io drain 476");
+    expect(fcntl(sr, F_SETPIPE_SZ, 1024) == 1024, "io shrink after drain");
+    expect(fcntl(sw, F_GETPIPE_SZ, 0) == 1024, "io shrink visible both ends");
+    expect(fcntl(sw, F_SETPIPE_SZ, 4096) == 4096, "io grow to 4096");
+    expect(fcntl(sr, F_GETPIPE_SZ, 0) == 4096, "io max size visible");
+    expect(close(sr) == 0 && close(sw) == 0, "io size pipe close");
+
+    // ---- blocking full write across wraps with a forked reader ----
+    check_io_blocking();
+
+    // ---- ppoll/pselect/epoll_pwait aliases and EPOLLRDHUP ----
+    expect(pipe_flags(0, &mut fds) == 0, "io alias pipe create");
+    let ar = fds[0] as u64;
+    let aw = fds[1] as u64;
+    let mut pfds = [
+        PollFd::new(ar as i32, POLLIN | POLLRDHUP),
+        PollFd::new(aw as i32, POLLOUT),
+    ];
+    expect(
+        ppoll(&mut pfds, 0) == 1 && pfds[0].revents == 0 && pfds[1].revents == POLLOUT,
+        "io ppoll initial write ready",
+    );
+    expect(write(aw, b"io") == 2, "io alias write");
+    pfds[0].revents = 0;
+    pfds[1].revents = 0;
+    expect(
+        ppoll(&mut pfds, 0) == 2
+            && pfds[0].revents == POLLIN
+            && pfds[1].revents == POLLOUT,
+        "io ppoll read and write ready",
+    );
+    let mut set = SelectSet::new();
+    let read_bit = 1u64 << (ar as u32);
+    let write_bit = 1u64 << (aw as u32);
+    set.readfds = read_bit;
+    set.writefds = write_bit;
+    expect(
+        pselect(&mut set, 64, 0) == 2
+            && set.readfds == read_bit
+            && set.writefds == write_bit
+            && set.exceptfds == 0,
+        "io pselect ready bitmaps",
+    );
+    expect(
+        read(ar, &mut buffer[..2]) == 2 && &buffer[..2] == b"io",
+        "io alias drain",
+    );
+    let mut read_set = SelectSet::new();
+    read_set.readfds = read_bit;
+    expect(
+        pselect(&mut read_set, 64, 30) == 0 && read_set.readfds == 0,
+        "io pselect timeout clears set",
+    );
+    let mut one_poll = [PollFd::new(ar as i32, POLLIN)];
+    expect(ppoll(&mut one_poll, 30) == 0, "io ppoll timeout");
+    expect(
+        syscall3(SYS_PSELECT, 0, 64, 0) == -1,
+        "io pselect null set rejected",
+    );
+    expect(
+        syscall3(SYS_PPOLL, 0, 1, 0) == -1,
+        "io ppoll null array rejected",
+    );
+
+    let epfd = epoll_create1(0);
+    expect(epfd >= 3, "io alias epoll create");
+    let cookie = 0xD00Du64;
+    expect(
+        epoll_ctl(
+            epfd as u64,
+            EPOLL_CTL_ADD,
+            ar,
+            Some(&EpollEvent::new(EPOLLIN | EPOLLRDHUP, cookie)),
+        ) == 0,
+        "io epoll add rd hup interest",
+    );
+    let mut events = [EpollEvent::new(0, 0); EPOLL_MAX_EVENTS];
+    expect(
+        epoll_pwait(epfd as u64, &mut events, 30) == 0,
+        "io epoll pwait timeout",
+    );
+    expect(close(aw) == 0, "io alias close writer");
+    expect(
+        epoll_pwait(epfd as u64, &mut events, 0) == 1
+            && events[0].data() == cookie
+            && (events[0].events() & EPOLLIN) != 0
+            && (events[0].events() & EPOLLRDHUP) != 0
+            && (events[0].events() & EPOLLHUP) != 0,
+        "io epoll pwait reports rd hup",
+    );
+    expect(
+        epoll_ctl(
+            epfd as u64,
+            EPOLL_CTL_MOD,
+            ar,
+            Some(&EpollEvent::new(EPOLLIN, 0xD00E)),
+        ) == 0,
+        "io epoll mod drops rd hup request",
+    );
+    expect(
+        epoll_pwait(epfd as u64, &mut events, 0) == 1
+            && events[0].data() == 0xD00E
+            && events[0].events() == (EPOLLIN | EPOLLHUP),
+        "io epoll pwait hup without rd hup",
+    );
+    let mut rd_poll = [PollFd::new(ar as i32, POLLIN | POLLRDHUP)];
+    expect(
+        ppoll(&mut rd_poll, 0) == 1
+            && (rd_poll[0].revents & POLLIN) != 0
+            && (rd_poll[0].revents & POLLRDHUP) != 0
+            && (rd_poll[0].revents & POLLHUP) != 0,
+        "io ppoll reports rd hup at EOF",
+    );
+    expect(
+        syscall3(SYS_EPOLL_PWAIT, epfd as u64, 0, 0) == -1,
+        "io epoll pwait null request rejected",
+    );
+    expect(close(ar) == 0 && close(epfd as u64) == 0, "io alias close");
+
+    // ---- shared epoll interest pool: 32 per instance, 128 shared ----
+    check_io_pool();
+    expect(unlink(path) == 0, "io tmpfs cleanup");
+
+    write_str("  [cat] io: pipe2, nonblock partial writes, 1..4 KiB ring resizes, full blocking wrap write, shared epoll pool and pselect/ppoll/epoll_pwait aliases ok\r\n");
+}
+
 fn check_spawnv() {
     let block = b"/bin/nano-helper\0run\0one\0two\0\0";
     let child = spawnv(block, 0);
@@ -2934,6 +3417,11 @@ pub extern "C" fn user_main(start: *const usize) -> ! {
             check_select();
             exit(14);
         }
+        if startup.argc() == 2 && startup.arg(1) == Some(&b"io"[..]) {
+            write_str("  [cat] startup: argc=2 argv=[/bin/nano-cat, io]\r\n");
+            check_io();
+            exit(15);
+        }
         expect(startup.argc() == 3, "process mode argc");
         expect(
             startup.arg(1) == Some(&b"procs"[..]),
@@ -2944,7 +3432,7 @@ pub extern "C" fn user_main(start: *const usize) -> ! {
             "process mode argv[2]",
         );
         write_str("  [cat] startup: argc=3 argv=[/bin/nano-cat, procs, alpha]\r\n");
-        write_str("  [cat] env: OS=Nano OS VERSION=0.23.0 PATH=/bin ARCH=");
+        write_str("  [cat] env: OS=Nano OS VERSION=0.24.0 PATH=/bin ARCH=");
         write_bytes(expected_arch());
         write_str("\r\n");
         check_allocator();

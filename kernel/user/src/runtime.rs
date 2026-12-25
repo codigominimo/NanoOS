@@ -75,20 +75,29 @@ pub const SYS_EPOLL_CREATE1: u64 = 47;
 pub const SYS_EPOLL_CTL: u64 = 48;
 pub const SYS_EPOLL_WAIT: u64 = 49;
 pub const SYS_SELECT: u64 = 50;
+pub const SYS_PIPE2: u64 = 51;
+pub const SYS_PSELECT: u64 = 52;
+pub const SYS_PPOLL: u64 = 53;
+pub const SYS_EPOLL_PWAIT: u64 = 54;
 
 pub const F_GETFD: u64 = 1;
 pub const F_SETFD: u64 = 2;
 pub const F_GETFL: u64 = 3;
 pub const F_SETFL: u64 = 4;
+pub const F_SETPIPE_SZ: u64 = 1031;
+pub const F_GETPIPE_SZ: u64 = 1032;
 pub const FD_CLOEXEC: u64 = 1;
 pub const O_NONBLOCK: u64 = 32;
 pub const PIPE_CLOEXEC: u64 = 1;
 pub const PIPE_NONBLOCK: u64 = 2;
+pub const PIPE2_CLOEXEC: u64 = 0x8_0000;
+pub const PIPE2_NONBLOCK: u64 = 0x800;
 
 pub const POLLIN: i16 = 0x0001;
 pub const POLLOUT: i16 = 0x0004;
 pub const POLLERR: i16 = 0x0008;
 pub const POLLHUP: i16 = 0x0010;
+pub const POLLRDHUP: i16 = 0x2000;
 pub const POLLNVAL: i16 = 0x0020;
 pub const POLL_MAX_FDS: usize = 16;
 
@@ -100,6 +109,7 @@ pub const EPOLLIN: u32 = 0x001;
 pub const EPOLLOUT: u32 = 0x004;
 pub const EPOLLERR: u32 = 0x008;
 pub const EPOLLHUP: u32 = 0x010;
+pub const EPOLLRDHUP: u32 = 0x2000;
 pub const EPOLLONESHOT: u32 = 1 << 30;
 pub const EPOLLET: u32 = 1 << 31;
 pub const EPOLL_MAX_EVENTS: usize = 16;
@@ -368,6 +378,14 @@ pub fn pipe_flags(flags: u64, fds: &mut [u32; 2]) -> i64 {
     syscall3(SYS_PIPE, flags, fds.as_mut_ptr() as u64, 0)
 }
 
+/// Linux-flag anonymous pipe (`SYS_PIPE2`): `PIPE2_CLOEXEC` marks both new
+/// descriptors close-on-exec and `PIPE2_NONBLOCK` starts both ends
+/// nonblocking.  Writes `[read_fd, write_fd]` and returns 0, or -1 without
+/// side effects on invalid flags, buffer or resource exhaustion.
+pub fn pipe2(flags: u64, fds: &mut [u32; 2]) -> i64 {
+    syscall3(SYS_PIPE2, flags, fds.as_mut_ptr() as u64, 0)
+}
+
 /// Wait for readiness on up to `POLL_MAX_FDS` descriptors.  `timeout_ms < 0`
 /// waits indefinitely, `0` polls immediately, and a positive value sleeps for
 /// at most that many milliseconds; returns the number of entries with nonzero
@@ -423,6 +441,23 @@ pub fn epoll_wait(epfd: u64, events: &mut [EpollEvent], timeout_ms: i32) -> i64 
     )
 }
 
+/// `epoll_wait` with the `epoll_pwait` ABI (`SYS_EPOLL_PWAIT`).  Signals are
+/// not implemented, so the implicit signal mask is always empty and the
+/// readiness engine and timeout behavior match `epoll_wait`.
+pub fn epoll_pwait(epfd: u64, events: &mut [EpollEvent], timeout_ms: i32) -> i64 {
+    let block = EpollWaitBlock {
+        events: events.as_mut_ptr() as u64,
+        maxevents: events.len() as u32,
+        timeout_ms,
+    };
+    syscall3(
+        SYS_EPOLL_PWAIT,
+        epfd,
+        &block as *const EpollWaitBlock as u64,
+        0,
+    )
+}
+
 /// Wait using `SYS_SELECT` over three 64-bit fd-set bitmaps.  `nfds` (0..64)
 /// bounds the descriptors examined; bits at or above it are ignored.  Bit
 /// `fd` corresponds to descriptor `fd` in each set.  Ready bits replace the
@@ -433,6 +468,30 @@ pub fn select(set: &mut SelectSet, nfds: u32, timeout_ms: i32) -> i64 {
         SYS_SELECT,
         set as *mut SelectSet as u64,
         nfds as u64,
+        timeout_ms as u64,
+    )
+}
+
+/// `select` with the `pselect` ABI (`SYS_PSELECT`).  Signals are not
+/// implemented, so the implicit signal mask is always empty and the three
+/// 64-bit fd-set bitmaps and timeout semantics match `select`.
+pub fn pselect(set: &mut SelectSet, nfds: u32, timeout_ms: i32) -> i64 {
+    syscall3(
+        SYS_PSELECT,
+        set as *mut SelectSet as u64,
+        nfds as u64,
+        timeout_ms as u64,
+    )
+}
+
+/// `poll` with the `ppoll` ABI (`SYS_PPOLL`).  Signals are not implemented,
+/// so the implicit signal mask is always empty and the readiness engine and
+/// timeout behavior match `poll`.
+pub fn ppoll(fds: &mut [PollFd], timeout_ms: i32) -> i64 {
+    syscall3(
+        SYS_PPOLL,
+        fds.as_mut_ptr() as u64,
+        fds.len() as u64,
         timeout_ms as u64,
     )
 }

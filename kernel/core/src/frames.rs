@@ -270,7 +270,7 @@ pub fn run_selftest(allocator: &mut FrameAllocator, physical_offset: u64) -> boo
         match allocator.allocate() {
             Some(address) => *slot = address,
             None => {
-                println!("  [3/26] frame allocator     : FAIL (exhausted)");
+                println!("  [3/27] frame allocator     : FAIL (exhausted)");
                 return false;
             }
         }
@@ -313,7 +313,7 @@ pub fn run_selftest(allocator: &mut FrameAllocator, physical_offset: u64) -> boo
 
     let passed = ok && reused_ok;
     println!(
-        "  [3/26] frame allocator     : {} ({} frames, pattern verified, freed, {})",
+        "  [3/27] frame allocator     : {} ({} frames, pattern verified, freed, {})",
         if passed { "PASS" } else { "FAIL" },
         COUNT,
         if reused_ok { "reused" } else { "not reused" }

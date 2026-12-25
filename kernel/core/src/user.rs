@@ -64,6 +64,10 @@
 //! | 48 | `epoll_ctl` | epoll fd, packed target/op, event pointer | 0 or -1 |
 //! | 49 | `epoll_wait` | epoll fd, 16-byte request pointer | ready events, 0 on timeout, or -1 |
 //! | 50 | `select`   | 24-byte bitmap block pointer, nfds (0..64), timeout ms | ready-bit total, 0 on timeout, or -1 |
+//! | 51 | `pipe2`    | Linux flags (`O_CLOEXEC` 0x80000, `O_NONBLOCK` 0x800), out pointer | 0 and two u32 fds written, or -1 |
+//! | 52 | `pselect`  | same as `select` (no signals: implicit empty mask) | ready-bit total, 0 on timeout, or -1 |
+//! | 53 | `ppoll`    | same as `poll` (no signals: implicit empty mask) | ready entries, 0 on timeout, or -1 |
+//! | 54 | `epoll_pwait` | same as `epoll_wait` (no signals: implicit empty mask) | ready events, 0 on timeout, or -1 |
 //!
 //! Every user process starts with an argument and environment vector on its
 //! stack: the initial stack pointer points at an `argc` word followed by
@@ -74,7 +78,7 @@
 //! arguments) terminated by an empty string (a trailing double NUL) and
 //! appends them to `argv[0]` (at most seven extra arguments, 64 bytes each,
 //! block at most 512 bytes).  The environment is the fixed default list
-//! `OS=Nano OS`, `VERSION=0.23.0`, `PATH=/bin` and `ARCH=x86-64`/`i686`.
+//! `OS=Nano OS`, `VERSION=0.24.0`, `PATH=/bin` and `ARCH=x86-64`/`i686`.
 //!
 //! `open` flags are `O_RDONLY` (0), `O_WRONLY` (1), `O_RDWR` (2), `O_CREAT`
 //! (4), `O_TRUNC` (8) and `O_APPEND` (16).  Initrd entries accept only plain
@@ -165,6 +169,15 @@
 //! descriptors): ready bits replace the bitmaps, `exceptfds` reports `POLLERR`
 //! and `POLLHUP`, and the ready-bit total is returned; timeouts and blocking
 //! waits share the poll wait queue.
+//! Phase 24 expands readiness and I/O: blocking pipe writes retry across ring
+//! wrap until the entire user buffer is transferred (nonblocking writes keep
+//! partial semantics), `SYS_PIPE2` accepts Linux `O_CLOEXEC`/`O_NONBLOCK`
+//! numeric flags, `open` accepts `O_NONBLOCK` and `fcntl` supports
+//! `F_GETPIPE_SZ`/`F_SETPIPE_SZ` for per-pipe 1 KiB..4 KiB rings (default
+//! 1 KiB), epoll interests use a shared dynamic pool (32 per instance, 128
+//! total) with `EPOLLRDHUP`, `pselect`/`ppoll`/`epoll_pwait` expose distinct
+//! entry points over the same readiness engine (signals are not implemented,
+//! so their signal masks are implicitly empty).
 //!
 //! PIDs pack the slot index in the low byte and a per-slot generation in the
 //! upper bits, so a stale PID from a recycled slot is rejected.  Finished user
@@ -242,6 +255,10 @@ pub const SYS_EPOLL_CREATE1: u64 = 47;
 pub const SYS_EPOLL_CTL: u64 = 48;
 pub const SYS_EPOLL_WAIT: u64 = 49;
 pub const SYS_SELECT: u64 = 50;
+pub const SYS_PIPE2: u64 = 51;
+pub const SYS_PSELECT: u64 = 52;
+pub const SYS_PPOLL: u64 = 53;
+pub const SYS_EPOLL_PWAIT: u64 = 54;
 
 const MAX_WRITE: u64 = 4096;
 const MAX_PATH: u64 = 256;
@@ -259,7 +276,7 @@ const MAX_ARG_LEN: usize = 64;
 const STARTUP_STACK_MARGIN: u64 = 1024;
 
 const ENV_OS: &[u8] = b"OS=Nano OS";
-const ENV_VERSION: &[u8] = b"VERSION=0.23.0";
+const ENV_VERSION: &[u8] = b"VERSION=0.24.0";
 const ENV_PATH: &[u8] = b"PATH=/bin";
 #[cfg(target_arch = "x86_64")]
 const ENV_ARCH: &[u8] = b"ARCH=x86-64";
@@ -296,14 +313,19 @@ const O_RDWR: u64 = 2;
 const O_CREAT: u64 = 4;
 const O_TRUNC: u64 = 8;
 const O_APPEND: u64 = 16;
-const O_VALID: u64 = O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND;
+const O_VALID: u64 = O_ACCMODE | O_CREAT | O_TRUNC | O_APPEND | O_NONBLOCK;
 
 const F_GETFD: u64 = 1;
 const F_SETFD: u64 = 2;
 const F_GETFL: u64 = 3;
 const F_SETFL: u64 = 4;
+const F_SETPIPE_SZ: u64 = 1031;
+const F_GETPIPE_SZ: u64 = 1032;
 const FD_CLOEXEC: u64 = 1;
 const O_NONBLOCK: u64 = 32;
+/// Linux numeric `pipe2` flags (distinct from the internal fcntl `O_NONBLOCK`).
+const PIPE2_CLOEXEC: u64 = 0x8_0000;
+const PIPE2_NONBLOCK: u64 = 0x800;
 /// Flags accepted by `SYS_PIPE`: mark both ends close-on-exec, and/or
 /// create both ends nonblocking (`O_NONBLOCK`).
 const PIPE_CLOEXEC: u64 = 1;
@@ -314,17 +336,21 @@ const KIND_TMPFS: u8 = 2;
 const KIND_PIPE: u8 = 3;
 const MAX_PIPES: usize = 8;
 const PIPE_BUFFER_SIZE: usize = 1024;
+const MAX_PIPE_BUFFER_SIZE: usize = 4096;
 /// `SYS_POLL` readiness flags (Linux values) and record limit.
 const POLLIN: u16 = 0x0001;
 const POLLOUT: u16 = 0x0004;
 const POLLERR: u16 = 0x0008;
 const POLLHUP: u16 = 0x0010;
+const POLLRDHUP: u16 = 0x2000;
 const POLLNVAL: u16 = 0x0020;
 const MAX_POLL_FDS: usize = 16;
 
 const KIND_EPOLL: u8 = 4;
 const MAX_EPOLLS: usize = 8;
-const MAX_EPOLL_ENTRIES: usize = 16;
+const MAX_EPOLL_ENTRIES: usize = 32;
+const MAX_EPOLL_INTERESTS: usize = 128;
+const EPOLL_NONE: u8 = u8::MAX;
 const MAX_EPOLL_EVENTS: usize = 16;
 const EPOLL_CLOEXEC: u64 = 1;
 const EPOLL_CTL_ADD: u64 = 1;
@@ -334,7 +360,8 @@ const EPOLLIN: u32 = 0x001;
 const EPOLLOUT: u32 = 0x004;
 const EPOLLERR: u32 = 0x008;
 const EPOLLHUP: u32 = 0x010;
-const EPOLL_EVENT_MASK: u32 = EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP;
+const EPOLLRDHUP: u32 = 0x2000;
+const EPOLL_EVENT_MASK: u32 = EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP;
 const EPOLLONESHOT: u32 = 1 << 30;
 const EPOLLET: u32 = 1 << 31;
 const EPOLL_CTL_MASK: u32 = EPOLL_EVENT_MASK | EPOLLONESHOT | EPOLLET;
@@ -444,7 +471,8 @@ struct Pipe {
     head: u16,
     tail: u16,
     len: u16,
-    data: [u8; PIPE_BUFFER_SIZE],
+    capacity: u16,
+    data: [u8; MAX_PIPE_BUFFER_SIZE],
 }
 
 impl Pipe {
@@ -455,7 +483,8 @@ impl Pipe {
         head: 0,
         tail: 0,
         len: 0,
-        data: [0; PIPE_BUFFER_SIZE],
+        capacity: PIPE_BUFFER_SIZE as u16,
+        data: [0; MAX_PIPE_BUFFER_SIZE],
     };
 }
 
@@ -463,6 +492,11 @@ static mut PIPES: [Pipe; MAX_PIPES] = [Pipe::EMPTY; MAX_PIPES];
 static PIPE_READ_WAIT: [WaitQueue; MAX_PIPES] = [const { WaitQueue::new() }; MAX_PIPES];
 static PIPE_WRITE_WAIT: [WaitQueue; MAX_PIPES] = [const { WaitQueue::new() }; MAX_PIPES];
 static POLL_WAIT: WaitQueue = WaitQueue::new();
+static mut PIPE_RESIZE_SCRATCH: [u8; MAX_PIPE_BUFFER_SIZE] = [0; MAX_PIPE_BUFFER_SIZE];
+
+fn resize_scratch() -> &'static mut [u8; MAX_PIPE_BUFFER_SIZE] {
+    unsafe { &mut *core::ptr::addr_of_mut!(PIPE_RESIZE_SCRATCH) }
+}
 
 fn pipes() -> &'static mut [Pipe; MAX_PIPES] {
     unsafe { &mut *core::ptr::addr_of_mut!(PIPES) }
@@ -482,6 +516,7 @@ struct EpollEntry {
     data: u64,
     armed: bool,
     last_revents: u32,
+    next: u8,
 }
 
 impl EpollEntry {
@@ -492,22 +527,28 @@ impl EpollEntry {
         data: 0,
         armed: false,
         last_revents: 0,
+        next: EPOLL_NONE,
     };
 }
 
 /// One epoll object shared by descriptor references (`dup`, `fork` and
-/// inherited descriptors point at the same instance).  The interest list is a
-/// fixed array; closing the last description releases every retained target.
+/// inherited descriptors point at the same instance).  Interests are nodes in
+/// a shared 128-entry pool linked in registration order, so any instance can
+/// hold up to 32 interests while the total across all epolls stays bounded.
 #[derive(Clone, Copy)]
 struct EpollInstance {
     used: bool,
-    entries: [EpollEntry; MAX_EPOLL_ENTRIES],
+    head: u8,
+    tail: u8,
+    count: u8,
 }
 
 impl EpollInstance {
     const EMPTY: Self = Self {
         used: false,
-        entries: [EpollEntry::EMPTY; MAX_EPOLL_ENTRIES],
+        head: EPOLL_NONE,
+        tail: EPOLL_NONE,
+        count: 0,
     };
 }
 
@@ -518,9 +559,15 @@ struct EpollResult {
 }
 
 static mut EPOLLS: [EpollInstance; MAX_EPOLLS] = [EpollInstance::EMPTY; MAX_EPOLLS];
+static mut EPOLL_POOL: [EpollEntry; MAX_EPOLL_INTERESTS] =
+    [EpollEntry::EMPTY; MAX_EPOLL_INTERESTS];
 
 fn epolls() -> &'static mut [EpollInstance; MAX_EPOLLS] {
     unsafe { &mut *core::ptr::addr_of_mut!(EPOLLS) }
+}
+
+fn epoll_pool() -> &'static mut [EpollEntry; MAX_EPOLL_INTERESTS] {
+    unsafe { &mut *core::ptr::addr_of_mut!(EPOLL_POOL) }
 }
 
 /// Number of live epoll objects.
@@ -538,12 +585,7 @@ pub fn active_epoll_count() -> u32 {
 pub fn active_epoll_entries() -> u32 {
     let restore = interrupts::enabled();
     interrupts::disable();
-    let mut total = 0u32;
-    for epoll in epolls().iter() {
-        if epoll.used {
-            total += epoll.entries.iter().filter(|entry| entry.used).count() as u32;
-        }
-    }
+    let total = epoll_pool().iter().filter(|entry| entry.used).count() as u32;
     if restore {
         interrupts::enable();
     }
@@ -572,7 +614,9 @@ fn pipe_read_ready(index: usize) -> bool {
 /// appeared, the last reader closed (broken pipe), or the slot vanished.
 fn pipe_write_ready(index: usize) -> bool {
     let pipe = &mut pipes()[index];
-    !pipe.used || pipe.readers == 0 || (pipe.len as usize) < PIPE_BUFFER_SIZE
+    !pipe.used
+        || pipe.readers == 0
+        || (pipe.len as usize) < pipe.capacity as usize
 }
 
 /// Read from an anonymous pipe into a validated writable user buffer.
@@ -603,9 +647,10 @@ fn pipe_read(desc_index: usize, destination: u64, length: usize) -> i64 {
             return -1;
         }
         if pipe.len != 0 {
+            let capacity = pipe.capacity as usize;
             let count = core::cmp::min(length, pipe.len as usize);
             let head = pipe.head as usize;
-            let first = core::cmp::min(count, PIPE_BUFFER_SIZE - head);
+            let first = core::cmp::min(count, capacity - head);
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     pipe.data.as_ptr().add(head),
@@ -620,7 +665,7 @@ fn pipe_read(desc_index: usize, destination: u64, length: usize) -> i64 {
                     );
                 }
             }
-            pipe.head = ((head + count) % PIPE_BUFFER_SIZE) as u16;
+            pipe.head = ((head + count) % capacity) as u16;
             pipe.len -= count as u16;
             PIPE_WRITE_WAIT[pipe_index].wake_all();
             POLL_WAIT.wake_all();
@@ -653,10 +698,12 @@ fn pipe_read(desc_index: usize, destination: u64, length: usize) -> i64 {
     }
 }
 
-/// Write to an anonymous pipe from a validated readable user buffer.  A write
-/// larger than the free ring space transfers a partial count immediately;
-/// only a completely full pipe blocks (or returns -1 with `O_NONBLOCK`).  A
-/// pipe with no remaining reader descriptions fails as a broken pipe.
+/// Write to an anonymous pipe from a validated readable user buffer.
+/// Blocking writes transfer the entire buffer, sleeping on a full ring between
+/// chunks and continuing across ring wrap after readers free space.  A
+/// nonblocking write transfers what currently fits (possibly partial) and
+/// returns -1 with no progress when the ring is full.  A pipe with no remaining
+/// reader descriptions fails as a broken pipe.
 fn pipe_write(desc_index: usize, bytes: &[u8]) -> i64 {
     if desc_index >= MAX_DESCRIPTIONS {
         INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -668,56 +715,71 @@ fn pipe_write(desc_index: usize, bytes: &[u8]) -> i64 {
         return -1;
     }
     PIPE_WRITE_CALLS.fetch_add(1, Ordering::Relaxed);
+    let mut total = 0usize;
     let restore = interrupts::enabled();
     loop {
         interrupts::disable();
         let flags = descriptions()[desc_index].flags;
-        let pipe = &mut pipes()[pipe_index];
-        if !pipe.used {
-            if restore {
-                interrupts::enable();
+        {
+            let pipe = &mut pipes()[pipe_index];
+            if !pipe.used {
+                if restore {
+                    interrupts::enable();
+                }
+                INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+                return -1;
             }
-            INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
-            return -1;
-        }
-        if pipe.readers == 0 {
-            PIPE_BROKEN_WRITES.fetch_add(1, Ordering::Relaxed);
-            if restore {
-                interrupts::enable();
+            if pipe.readers == 0 {
+                PIPE_BROKEN_WRITES.fetch_add(1, Ordering::Relaxed);
+                if restore {
+                    interrupts::enable();
+                }
+                return if total == 0 { -1 } else { total as i64 };
             }
-            return -1;
-        }
-        if bytes.is_empty() {
-            if restore {
-                interrupts::enable();
+            if total == bytes.len() {
+                if restore {
+                    interrupts::enable();
+                }
+                return total as i64;
             }
-            return 0;
-        }
-        let free = PIPE_BUFFER_SIZE - pipe.len as usize;
-        if free != 0 {
-            let count = core::cmp::min(bytes.len(), free);
-            let tail = pipe.tail as usize;
-            let first = core::cmp::min(count, PIPE_BUFFER_SIZE - tail);
-            pipe.data[tail..tail + first].copy_from_slice(&bytes[..first]);
-            if count > first {
-                pipe.data[..count - first].copy_from_slice(&bytes[first..count]);
+            let capacity = pipe.capacity as usize;
+            let free = capacity.saturating_sub(pipe.len as usize);
+            if free != 0 {
+                let remaining = &bytes[total..];
+                let count = core::cmp::min(remaining.len(), free);
+                let tail = pipe.tail as usize;
+                let first = core::cmp::min(count, capacity - tail);
+                pipe.data[tail..tail + first].copy_from_slice(&remaining[..first]);
+                if count > first {
+                    pipe.data[..count - first].copy_from_slice(&remaining[first..count]);
+                }
+                pipe.tail = ((tail + count) % capacity) as u16;
+                pipe.len += count as u16;
+                PIPE_READ_WAIT[pipe_index].wake_all();
+                POLL_WAIT.wake_all();
+                PIPE_WRITE_BYTES.fetch_add(count as u32, Ordering::Relaxed);
+                total += count;
+                if total == bytes.len() {
+                    if restore {
+                        interrupts::enable();
+                    }
+                    return total as i64;
+                }
+                if flags & O_NONBLOCK as u8 != 0 {
+                    if restore {
+                        interrupts::enable();
+                    }
+                    return total as i64;
+                }
+            } else if flags & O_NONBLOCK as u8 != 0 {
+                if total == 0 {
+                    PIPE_WOULD_BLOCK.fetch_add(1, Ordering::Relaxed);
+                }
+                if restore {
+                    interrupts::enable();
+                }
+                return if total == 0 { -1 } else { total as i64 };
             }
-            pipe.tail = ((tail + count) % PIPE_BUFFER_SIZE) as u16;
-            pipe.len += count as u16;
-            PIPE_READ_WAIT[pipe_index].wake_all();
-            POLL_WAIT.wake_all();
-            PIPE_WRITE_BYTES.fetch_add(count as u32, Ordering::Relaxed);
-            if restore {
-                interrupts::enable();
-            }
-            return count as i64;
-        }
-        if flags & O_NONBLOCK as u8 != 0 {
-            PIPE_WOULD_BLOCK.fetch_add(1, Ordering::Relaxed);
-            if restore {
-                interrupts::enable();
-            }
-            return -1;
         }
         let blocked = task::wait_on(&PIPE_WRITE_WAIT[pipe_index], u32::MAX, || {
             pipe_write_ready(pipe_index)
@@ -726,6 +788,112 @@ fn pipe_write(desc_index: usize, bytes: &[u8]) -> i64 {
             PIPE_BLOCKED_WRITES.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// Create an anonymous pipe with one read and one write description sharing
+/// a default-capacity ring, optionally marking both descriptors close-on-exec
+/// or nonblocking.  Writes the two u32 descriptors to `out_ptr` and returns 0,
+/// or -1 without consuming resources on exhaustion.  Must be called from a
+/// ring-3 syscall context; interrupts are disabled only around allocation.
+fn pipe_create_impl(cloexec: bool, nonblock: bool, out_ptr: u64) -> i64 {
+    if !user_writable(out_ptr, 8) {
+        INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+        return -1;
+    }
+    let Some(slot) = task::current_index() else {
+        INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+        return -1;
+    };
+    let pid = task::current_pid();
+    let restore = interrupts::enabled();
+    interrupts::disable();
+
+    let mut first_free: Option<usize> = None;
+    let mut second_free: Option<usize> = None;
+    for (index, entry) in open_files()[slot].iter().enumerate() {
+        if entry.pid != pid || entry.desc == 0 {
+            if first_free.is_none() {
+                first_free = Some(index);
+            } else {
+                second_free = Some(index);
+                break;
+            }
+        }
+    }
+    let (Some(read_slot), Some(write_slot)) = (first_free, second_free) else {
+        if restore {
+            interrupts::enable();
+        }
+        INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+        return -1;
+    };
+    let Some(pipe_index) = pipes().iter().position(|pipe| !pipe.used) else {
+        if restore {
+            interrupts::enable();
+        }
+        INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+        return -1;
+    };
+    let extra = if nonblock { O_NONBLOCK as u8 } else { 0 };
+    let Some(read_desc) = alloc_description(FileDescription {
+        refs: 1,
+        kind: KIND_PIPE,
+        index: pipe_index as u8,
+        handle: tmpfs::Handle::NONE,
+        flags: (O_RDONLY as u8) | extra,
+        offset: 0,
+    }) else {
+        if restore {
+            interrupts::enable();
+        }
+        INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+        return -1;
+    };
+    let Some(write_desc) = alloc_description(FileDescription {
+        refs: 1,
+        kind: KIND_PIPE,
+        index: pipe_index as u8,
+        handle: tmpfs::Handle::NONE,
+        flags: (O_WRONLY as u8) | extra,
+        offset: 0,
+    }) else {
+        release_description(read_desc);
+        if restore {
+            interrupts::enable();
+        }
+        INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+        return -1;
+    };
+    pipes()[pipe_index] = Pipe {
+        used: true,
+        readers: 1,
+        writers: 1,
+        head: 0,
+        tail: 0,
+        len: 0,
+        capacity: PIPE_BUFFER_SIZE as u16,
+        data: [0; MAX_PIPE_BUFFER_SIZE],
+    };
+    open_files()[slot][read_slot] = OpenFd {
+        pid,
+        desc: (read_desc + 1) as u8,
+        cloexec,
+    };
+    open_files()[slot][write_slot] = OpenFd {
+        pid,
+        desc: (write_desc + 1) as u8,
+        cloexec,
+    };
+    let read_fd = (FIRST_FILE_FD + read_slot as u64) as u32;
+    let write_fd = (FIRST_FILE_FD + write_slot as u64) as u32;
+    unsafe {
+        core::ptr::write_unaligned(out_ptr as *mut u32, read_fd);
+        core::ptr::write_unaligned((out_ptr + 4) as *mut u32, write_fd);
+    }
+    if restore {
+        interrupts::enable();
+    }
+    0
 }
 
 /// Compute readiness for one live shared description.  `POLLERR`/`POLLHUP`
@@ -760,6 +928,9 @@ fn description_revents(desc_index: usize, events: u16) -> u16 {
                     if events & POLLIN != 0 && (pipe.len != 0 || pipe.writers == 0) {
                         revents |= POLLIN;
                     }
+                    if events & POLLRDHUP != 0 && pipe.writers == 0 {
+                        revents |= POLLRDHUP;
+                    }
                     if pipe.writers == 0 {
                         revents |= POLLHUP;
                     }
@@ -767,7 +938,7 @@ fn description_revents(desc_index: usize, events: u16) -> u16 {
                 O_WRONLY => {
                     if events & POLLOUT != 0
                         && pipe.readers != 0
-                        && (pipe.len as usize) < PIPE_BUFFER_SIZE
+                        && (pipe.len as usize) < pipe.capacity as usize
                     {
                         revents |= POLLOUT;
                     }
@@ -885,6 +1056,86 @@ fn poll_wait_impl(pointer: u64, count: usize, timeout_ms: i64) -> i64 {
     }
 }
 
+/// Find the interest node in `ep_index` retaining `desc_index`, walking the
+/// registration-order linked list from its head.
+fn epoll_find(ep_index: usize, desc_index: usize) -> Option<usize> {
+    if ep_index >= MAX_EPOLLS || !epolls()[ep_index].used {
+        return None;
+    }
+    let mut cursor = epolls()[ep_index].head;
+    while cursor != EPOLL_NONE {
+        let node = cursor as usize;
+        if node >= MAX_EPOLL_INTERESTS {
+            return None;
+        }
+        let entry = epoll_pool()[node];
+        if !entry.used {
+            return None;
+        }
+        if entry.desc as usize == desc_index {
+            return Some(node);
+        }
+        cursor = entry.next;
+    }
+    None
+}
+
+/// Allocate one free node from the shared epoll interest pool.
+fn epoll_alloc_entry() -> Option<usize> {
+    epoll_pool().iter().position(|entry| !entry.used)
+}
+
+/// Append an allocated node at the tail of an instance's interest list.
+fn epoll_append(ep_index: usize, entry_index: usize) {
+    if ep_index >= MAX_EPOLLS || entry_index >= MAX_EPOLL_INTERESTS {
+        return;
+    }
+    let tail = epolls()[ep_index].tail;
+    epoll_pool()[entry_index].next = EPOLL_NONE;
+    if tail != EPOLL_NONE && (tail as usize) < MAX_EPOLL_INTERESTS {
+        epoll_pool()[tail as usize].next = entry_index as u8;
+    }
+    let instance = &mut epolls()[ep_index];
+    if instance.count == 0 {
+        instance.head = entry_index as u8;
+    }
+    instance.tail = entry_index as u8;
+    instance.count = instance.count.saturating_add(1);
+}
+
+/// Unlink and clear one interest node from an instance's linked list.
+fn epoll_unlink(ep_index: usize, entry_index: usize) -> bool {
+    if ep_index >= MAX_EPOLLS || !epolls()[ep_index].used || entry_index >= MAX_EPOLL_INTERESTS {
+        return false;
+    }
+    let mut previous = EPOLL_NONE;
+    let mut cursor = epolls()[ep_index].head;
+    while cursor != EPOLL_NONE {
+        let node = cursor as usize;
+        if node >= MAX_EPOLL_INTERESTS {
+            return false;
+        }
+        let entry = epoll_pool()[node];
+        if node == entry_index {
+            let next = entry.next;
+            if previous == EPOLL_NONE {
+                epolls()[ep_index].head = next;
+            } else if (previous as usize) < MAX_EPOLL_INTERESTS {
+                epoll_pool()[previous as usize].next = next;
+            }
+            if epolls()[ep_index].tail == cursor {
+                epolls()[ep_index].tail = previous;
+            }
+            epolls()[ep_index].count = epolls()[ep_index].count.saturating_sub(1);
+            epoll_pool()[node] = EpollEntry::EMPTY;
+            return true;
+        }
+        previous = cursor;
+        cursor = entry.next;
+    }
+    false
+}
+
 /// Release one epoll instance and every description reference retained by its
 /// interest list.  Called with interrupts disabled when the last descriptor
 /// referring to the epoll description is dropped.  Added interest targets are
@@ -893,17 +1144,18 @@ fn epoll_release(index: usize) {
     if index >= MAX_EPOLLS || !epolls()[index].used {
         return;
     }
-    let mut entry_index = 0usize;
-    while entry_index < MAX_EPOLL_ENTRIES {
-        let (used, desc) = {
-            let entry = epolls()[index].entries[entry_index];
-            (entry.used, entry.desc)
-        };
-        if used {
-            epolls()[index].entries[entry_index] = EpollEntry::EMPTY;
-            release_description(desc as usize);
+    let mut cursor = epolls()[index].head;
+    while cursor != EPOLL_NONE {
+        let node = cursor as usize;
+        if node >= MAX_EPOLL_INTERESTS {
+            break;
         }
-        entry_index += 1;
+        let entry = epoll_pool()[node];
+        let next = entry.next;
+        let desc = entry.desc;
+        epoll_pool()[node] = EpollEntry::EMPTY;
+        release_description(desc as usize);
+        cursor = next;
     }
     epolls()[index] = EpollInstance::EMPTY;
 }
@@ -924,7 +1176,9 @@ fn epoll_entry_revents(desc_index: usize, requested: u32) -> u32 {
 /// Level-triggered entries report whenever ready; `EPOLLET` entries report
 /// only newly ready bits compared with `last_revents`; `EPOLLONESHOT` entries
 /// disarm after one delivery until `EPOLL_CTL_MOD` re-arms them.  The caller
-/// holds interrupts disabled and supplies a validated count.
+/// holds interrupts disabled and supplies a validated count.  The shared pool
+/// is traversed through each instance's linked list so interests beyond the
+/// old fixed per-instance array capacity work without copying node storage.
 fn epoll_collect(
     index: usize,
     max_events: usize,
@@ -934,14 +1188,19 @@ fn epoll_collect(
         return 0;
     }
     let mut count = 0usize;
-    let mut entry_index = 0usize;
-    while entry_index < MAX_EPOLL_ENTRIES && count < max_events {
-        let entry = epolls()[index].entries[entry_index];
+    let mut cursor = epolls()[index].head;
+    while cursor != EPOLL_NONE && count < max_events {
+        let node = cursor as usize;
+        if node >= MAX_EPOLL_INTERESTS {
+            break;
+        }
+        let entry = epoll_pool()[node];
+        let next = entry.next;
         if entry.used {
             let current = epoll_entry_revents(entry.desc as usize, entry.events);
             if current == 0 {
                 if entry.events & EPOLLET != 0 {
-                    epolls()[index].entries[entry_index].last_revents = 0;
+                    epoll_pool()[node].last_revents = 0;
                 }
             } else {
                 let oneshot = entry.events & EPOLLONESHOT != 0;
@@ -953,15 +1212,15 @@ fn epoll_collect(
                     };
                     count += 1;
                     if oneshot {
-                        epolls()[index].entries[entry_index].armed = false;
+                        epoll_pool()[node].armed = false;
                     }
                     if edge {
-                        epolls()[index].entries[entry_index].last_revents = current;
+                        epoll_pool()[node].last_revents = current;
                     }
                 }
             }
         }
-        entry_index += 1;
+        cursor = next;
     }
     count
 }
@@ -969,19 +1228,25 @@ fn epoll_collect(
 /// Readiness predicate used by `task::wait_on` while a task sleeps in
 /// `SYS_EPOLL_WAIT`; runs with interrupts disabled.  Edge-triggered entries
 /// clear their observed mask when readiness drops to zero so a later return
-/// to readiness is a fresh edge.
+/// to readiness is a fresh edge.  The shared pool is traversed through the
+/// instance's linked list in registration order.
 fn epoll_any_ready(index: usize) -> bool {
     if index >= MAX_EPOLLS || !epolls()[index].used {
         return false;
     }
-    let mut entry_index = 0usize;
-    while entry_index < MAX_EPOLL_ENTRIES {
-        let entry = epolls()[index].entries[entry_index];
+    let mut cursor = epolls()[index].head;
+    while cursor != EPOLL_NONE {
+        let node = cursor as usize;
+        if node >= MAX_EPOLL_INTERESTS {
+            break;
+        }
+        let entry = epoll_pool()[node];
+        let next = entry.next;
         if entry.used {
             let current = epoll_entry_revents(entry.desc as usize, entry.events);
             if current == 0 {
                 if entry.events & EPOLLET != 0 && entry.last_revents != 0 {
-                    epolls()[index].entries[entry_index].last_revents = 0;
+                    epoll_pool()[node].last_revents = 0;
                 }
             } else if (entry.events & EPOLLONESHOT == 0 || entry.armed)
                 && (entry.events & EPOLLET == 0 || current & !entry.last_revents != 0)
@@ -989,7 +1254,7 @@ fn epoll_any_ready(index: usize) -> bool {
                 return true;
             }
         }
-        entry_index += 1;
+        cursor = next;
     }
     false
 }
@@ -1125,40 +1390,37 @@ fn epoll_ctl_impl(epfd: u64, packed: u64, event_ptr: u64) -> i64 {
         return -1;
     }
 
-    let mut found: Option<usize> = None;
-    let mut free: Option<usize> = None;
-    let mut entry_index = 0usize;
-    while entry_index < MAX_EPOLL_ENTRIES {
-        let entry = epolls()[ep_index].entries[entry_index];
-        if entry.used {
-            if entry.desc as usize == target_desc {
-                found = Some(entry_index);
-                break;
-            }
-        } else if free.is_none() {
-            free = Some(entry_index);
-        }
-        entry_index += 1;
-    }
-
+    let found = epoll_find(ep_index, target_desc);
     match op {
         EPOLL_CTL_ADD => {
-            if found.is_some() || free.is_none() || !retain_description(target_desc) {
+            if found.is_some()
+                || epolls()[ep_index].count >= MAX_EPOLL_ENTRIES as u8
+                || !retain_description(target_desc)
+            {
                 if restore {
                     interrupts::enable();
                 }
                 INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
                 return -1;
             }
-            let entry_index = free.unwrap_or(0);
-            epolls()[ep_index].entries[entry_index] = EpollEntry {
+            let Some(entry_index) = epoll_alloc_entry() else {
+                release_description(target_desc);
+                if restore {
+                    interrupts::enable();
+                }
+                INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+                return -1;
+            };
+            epoll_pool()[entry_index] = EpollEntry {
                 used: true,
                 desc: target_desc as u8,
                 events,
                 data,
                 armed: true,
                 last_revents: 0,
+                next: EPOLL_NONE,
             };
+            epoll_append(ep_index, entry_index);
         }
         EPOLL_CTL_MOD => {
             let Some(entry_index) = found else {
@@ -1168,7 +1430,7 @@ fn epoll_ctl_impl(epfd: u64, packed: u64, event_ptr: u64) -> i64 {
                 INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
                 return -1;
             };
-            let entry = &mut epolls()[ep_index].entries[entry_index];
+            let entry = &mut epoll_pool()[entry_index];
             entry.events = events;
             entry.data = data;
             entry.armed = true;
@@ -1182,8 +1444,15 @@ fn epoll_ctl_impl(epfd: u64, packed: u64, event_ptr: u64) -> i64 {
                 INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
                 return -1;
             };
-            epolls()[ep_index].entries[entry_index] = EpollEntry::EMPTY;
-            release_description(target_desc);
+            let desc = epoll_pool()[entry_index].desc;
+            if !epoll_unlink(ep_index, entry_index) {
+                if restore {
+                    interrupts::enable();
+                }
+                INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+                return -1;
+            }
+            release_description(desc as usize);
         }
     }
     POLL_WAIT.wake_all();
@@ -1651,6 +1920,8 @@ static EXEC_FAILURES: AtomicU32 = AtomicU32::new(0);
 static FORKED_FDS: AtomicU32 = AtomicU32::new(0);
 static CLOEXEC_CLOSED: AtomicU32 = AtomicU32::new(0);
 static PIPE_CALLS: AtomicU32 = AtomicU32::new(0);
+static PIPE2_CALLS: AtomicU32 = AtomicU32::new(0);
+static PIPE_RESIZE_CALLS: AtomicU32 = AtomicU32::new(0);
 static PIPE_READ_CALLS: AtomicU32 = AtomicU32::new(0);
 static PIPE_WRITE_CALLS: AtomicU32 = AtomicU32::new(0);
 static PIPE_READ_BYTES: AtomicU32 = AtomicU32::new(0);
@@ -1668,12 +1939,16 @@ static POLL_NVAL: AtomicU32 = AtomicU32::new(0);
 static EPOLL_CREATE_CALLS: AtomicU32 = AtomicU32::new(0);
 static EPOLL_CTL_SUCCESSES: AtomicU32 = AtomicU32::new(0);
 static EPOLL_READY_EVENTS: AtomicU32 = AtomicU32::new(0);
+static EPOLL_WAIT_CALLS: AtomicU32 = AtomicU32::new(0);
 static EPOLL_BLOCKED: AtomicU32 = AtomicU32::new(0);
 static EPOLL_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 static SELECT_CALLS: AtomicU32 = AtomicU32::new(0);
 static SELECT_BLOCKED: AtomicU32 = AtomicU32::new(0);
 static SELECT_TIMEOUTS: AtomicU32 = AtomicU32::new(0);
 static SELECT_READY_FDS: AtomicU32 = AtomicU32::new(0);
+static PSELECT_CALLS: AtomicU32 = AtomicU32::new(0);
+static PPOLL_CALLS: AtomicU32 = AtomicU32::new(0);
+static EPOLL_PWAIT_CALLS: AtomicU32 = AtomicU32::new(0);
 
 /// Counters exposed to the `user` command and the self-test.
 #[derive(Clone, Copy)]
@@ -1746,6 +2021,8 @@ pub struct Stats {
     pub forked_fds: u32,
     pub cloexec_closed: u32,
     pub pipe_calls: u32,
+    pub pipe2_calls: u32,
+    pub pipe_resize_calls: u32,
     pub pipe_read_calls: u32,
     pub pipe_write_calls: u32,
     pub pipe_read_bytes: u32,
@@ -1763,12 +2040,16 @@ pub struct Stats {
     pub epoll_create_calls: u32,
     pub epoll_ctl_successes: u32,
     pub epoll_ready_events: u32,
+    pub epoll_wait_calls: u32,
     pub epoll_blocked: u32,
     pub epoll_timeouts: u32,
     pub select_calls: u32,
     pub select_blocked: u32,
     pub select_timeouts: u32,
     pub select_ready_fds: u32,
+    pub pselect_calls: u32,
+    pub ppoll_calls: u32,
+    pub epoll_pwait_calls: u32,
 }
 
 pub fn stats() -> Stats {
@@ -1842,6 +2123,8 @@ pub fn stats() -> Stats {
         forked_fds: FORKED_FDS.load(Ordering::Relaxed),
         cloexec_closed: CLOEXEC_CLOSED.load(Ordering::Relaxed),
         pipe_calls: PIPE_CALLS.load(Ordering::Relaxed),
+        pipe2_calls: PIPE2_CALLS.load(Ordering::Relaxed),
+        pipe_resize_calls: PIPE_RESIZE_CALLS.load(Ordering::Relaxed),
         pipe_read_calls: PIPE_READ_CALLS.load(Ordering::Relaxed),
         pipe_write_calls: PIPE_WRITE_CALLS.load(Ordering::Relaxed),
         pipe_read_bytes: PIPE_READ_BYTES.load(Ordering::Relaxed),
@@ -1859,12 +2142,16 @@ pub fn stats() -> Stats {
         epoll_create_calls: EPOLL_CREATE_CALLS.load(Ordering::Relaxed),
         epoll_ctl_successes: EPOLL_CTL_SUCCESSES.load(Ordering::Relaxed),
         epoll_ready_events: EPOLL_READY_EVENTS.load(Ordering::Relaxed),
+        epoll_wait_calls: EPOLL_WAIT_CALLS.load(Ordering::Relaxed),
         epoll_blocked: EPOLL_BLOCKED.load(Ordering::Relaxed),
         epoll_timeouts: EPOLL_TIMEOUTS.load(Ordering::Relaxed),
         select_calls: SELECT_CALLS.load(Ordering::Relaxed),
         select_blocked: SELECT_BLOCKED.load(Ordering::Relaxed),
         select_timeouts: SELECT_TIMEOUTS.load(Ordering::Relaxed),
         select_ready_fds: SELECT_READY_FDS.load(Ordering::Relaxed),
+        pselect_calls: PSELECT_CALLS.load(Ordering::Relaxed),
+        ppoll_calls: PPOLL_CALLS.load(Ordering::Relaxed),
+        epoll_pwait_calls: EPOLL_PWAIT_CALLS.load(Ordering::Relaxed),
     }
 }
 
@@ -2011,15 +2298,18 @@ pub fn print_status() {
         descriptor_totals.cloexec_closed
     );
     println!(
-        "  User pipes  : {} active of {} ({} B ring each), {} pipe, {} read ({} B), {} write ({} B), {} blocked reads, {} blocked writes, {} EOF reads, {} broken writes, {} would-block",
+        "  User pipes  : {} active of {} (rings {}..{} B), {} pipe, {} pipe2, {} read ({} B), {} write ({} B), {} resizes, {} blocked reads, {} blocked writes, {} EOF reads, {} broken writes, {} would-block",
         active_pipe_count(),
         MAX_PIPES,
         PIPE_BUFFER_SIZE,
+        MAX_PIPE_BUFFER_SIZE,
         descriptor_totals.pipe_calls,
+        descriptor_totals.pipe2_calls,
         descriptor_totals.pipe_read_calls,
         descriptor_totals.pipe_read_bytes,
         descriptor_totals.pipe_write_calls,
         descriptor_totals.pipe_write_bytes,
+        descriptor_totals.pipe_resize_calls,
         descriptor_totals.pipe_blocked_reads,
         descriptor_totals.pipe_blocked_writes,
         descriptor_totals.pipe_eof_reads,
@@ -2027,28 +2317,32 @@ pub fn print_status() {
         descriptor_totals.pipe_would_block
     );
     println!(
-        "  User poll   : {} poll, {} blocked, {} timed out, {} ready fds, {} nval; POLLIN/POLLOUT on files and pipes",
+        "  User poll   : {} poll, {} ppoll, {} blocked, {} timed out, {} ready fds, {} nval; POLLIN/POLLOUT on files and pipes",
         descriptor_totals.poll_calls,
+        descriptor_totals.ppoll_calls,
         descriptor_totals.poll_blocked,
         descriptor_totals.poll_timeouts,
         descriptor_totals.poll_ready_fds,
         descriptor_totals.poll_nval
     );
     println!(
-        "  User epoll  : {} create1, {} ctl successes, {} ready events, {} blocked, {} timed out; {} epolls and {} interests active of {}/{}",
+        "  User epoll  : {} create1, {} ctl successes, {} ready events, {} epoll_wait, {} epoll_pwait, {} blocked, {} timed out; {} epolls and {} interests active of {}/{}",
         descriptor_totals.epoll_create_calls,
         descriptor_totals.epoll_ctl_successes,
         descriptor_totals.epoll_ready_events,
+        descriptor_totals.epoll_wait_calls,
+        descriptor_totals.epoll_pwait_calls,
         descriptor_totals.epoll_blocked,
         descriptor_totals.epoll_timeouts,
         active_epoll_count(),
         active_epoll_entries(),
         MAX_EPOLLS,
-        MAX_EPOLLS * MAX_EPOLL_ENTRIES
+        MAX_EPOLL_INTERESTS
     );
     println!(
-        "  User select : {} select, {} blocked, {} timed out, {} ready fds; three 64-bit fd-set bitmaps (nfds 0..64)",
+        "  User select : {} select, {} pselect, {} blocked, {} timed out, {} ready fds; three 64-bit fd-set bitmaps (nfds 0..64)",
         descriptor_totals.select_calls,
+        descriptor_totals.pselect_calls,
         descriptor_totals.select_blocked,
         descriptor_totals.select_timeouts,
         descriptor_totals.select_ready_fds
@@ -3098,8 +3392,9 @@ pub fn syscall(
             if let Some(file_index) =
                 ramfs::catalog().iter().position(|file| file.path == path)
             {
-                // Initrd entries are immutable: only plain O_RDONLY opens work.
-                if a != O_RDONLY {
+                // Initrd entries are immutable: only O_RDONLY (optionally
+                // O_NONBLOCK) opens work; mutating flags stay rejected.
+                if a & !(O_NONBLOCK as u64) != O_RDONLY {
                     INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
                     return -1;
                 }
@@ -3325,7 +3620,7 @@ pub fn syscall(
                 }
                 F_SETFL => {
                     if c & !O_NONBLOCK != 0
-                        || descriptions()[desc_index].kind != KIND_PIPE
+                        || descriptions()[desc_index].kind == KIND_EPOLL
                     {
                         INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
                         return -1;
@@ -3335,6 +3630,72 @@ pub fn syscall(
                         (entry.flags & !(O_NONBLOCK as u8)) | ((c as u8) & O_NONBLOCK as u8);
                     FCNTL_CALLS.fetch_add(1, Ordering::Relaxed);
                     0
+                }
+                F_GETPIPE_SZ => {
+                    let entry = descriptions()[desc_index];
+                    let pipe_index = entry.index as usize;
+                    if entry.kind != KIND_PIPE
+                        || pipe_index >= MAX_PIPES
+                        || !pipes()[pipe_index].used
+                    {
+                        INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+                        return -1;
+                    }
+                    FCNTL_CALLS.fetch_add(1, Ordering::Relaxed);
+                    pipes()[pipe_index].capacity as i64
+                }
+                F_SETPIPE_SZ => {
+                    if c < PIPE_BUFFER_SIZE as u64 || c > MAX_PIPE_BUFFER_SIZE as u64 {
+                        INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+                        return -1;
+                    }
+                    let requested = ((c as usize + (PIPE_BUFFER_SIZE - 1))
+                        / PIPE_BUFFER_SIZE)
+                        * PIPE_BUFFER_SIZE;
+                    let entry = descriptions()[desc_index];
+                    let pipe_index = entry.index as usize;
+                    if entry.kind != KIND_PIPE || pipe_index >= MAX_PIPES {
+                        INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+                        return -1;
+                    }
+                    let restore = interrupts::enabled();
+                    interrupts::disable();
+                    let pipe = &mut pipes()[pipe_index];
+                    if !pipe.used || pipe.len as usize > requested {
+                        if restore {
+                            interrupts::enable();
+                        }
+                        INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+                        return -1;
+                    }
+                    let len = pipe.len as usize;
+                    let old_capacity = pipe.capacity as usize;
+                    let head = pipe.head as usize;
+                    {
+                        let scratch = resize_scratch();
+                        let first = core::cmp::min(len, old_capacity - head);
+                        if first != 0 {
+                            scratch[..first]
+                                .copy_from_slice(&pipe.data[head..head + first]);
+                        }
+                        if len > first {
+                            scratch[first..len]
+                                .copy_from_slice(&pipe.data[..len - first]);
+                        }
+                        pipe.data[..len].copy_from_slice(&scratch[..len]);
+                    }
+                    pipe.head = 0;
+                    pipe.tail = (len % requested) as u16;
+                    pipe.capacity = requested as u16;
+                    PIPE_WRITE_WAIT[pipe_index].wake_all();
+                    PIPE_READ_WAIT[pipe_index].wake_all();
+                    POLL_WAIT.wake_all();
+                    PIPE_RESIZE_CALLS.fetch_add(1, Ordering::Relaxed);
+                    FCNTL_CALLS.fetch_add(1, Ordering::Relaxed);
+                    if restore {
+                        interrupts::enable();
+                    }
+                    requested as i64
                 }
                 _ => {
                     INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -3859,109 +4220,34 @@ pub fn syscall(
             0
         }
         SYS_PIPE => {
-            if a & !(PIPE_CLOEXEC | PIPE_NONBLOCK) != 0 || !user_writable(b, 8) {
+            if a & !(PIPE_CLOEXEC | PIPE_NONBLOCK) != 0 {
                 INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
                 return -1;
             }
-            let Some(slot) = task::current_index() else {
-                INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
-                return -1;
-            };
-            let pid = task::current_pid();
-            let restore = interrupts::enabled();
-            interrupts::disable();
-
-            let mut first_free: Option<usize> = None;
-            let mut second_free: Option<usize> = None;
-            for (index, entry) in open_files()[slot].iter().enumerate() {
-                if entry.pid != pid || entry.desc == 0 {
-                    if first_free.is_none() {
-                        first_free = Some(index);
-                    } else {
-                        second_free = Some(index);
-                        break;
-                    }
-                }
+            let result = pipe_create_impl(
+                a & PIPE_CLOEXEC != 0,
+                a & PIPE_NONBLOCK != 0,
+                b,
+            );
+            if result == 0 {
+                PIPE_CALLS.fetch_add(1, Ordering::Relaxed);
             }
-            let (Some(read_slot), Some(write_slot)) = (first_free, second_free) else {
-                if restore {
-                    interrupts::enable();
-                }
+            result
+        }
+        SYS_PIPE2 => {
+            if a & !(PIPE2_CLOEXEC | PIPE2_NONBLOCK) != 0 {
                 INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
                 return -1;
-            };
-            let Some(pipe_index) = pipes().iter().position(|pipe| !pipe.used) else {
-                if restore {
-                    interrupts::enable();
-                }
-                INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
-                return -1;
-            };
-            let extra = if a & PIPE_NONBLOCK != 0 {
-                O_NONBLOCK as u8
-            } else {
-                0
-            };
-            let Some(read_desc) = alloc_description(FileDescription {
-                refs: 1,
-                kind: KIND_PIPE,
-                index: pipe_index as u8,
-                handle: tmpfs::Handle::NONE,
-                flags: (O_RDONLY as u8) | extra,
-                offset: 0,
-            }) else {
-                if restore {
-                    interrupts::enable();
-                }
-                INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
-                return -1;
-            };
-            let Some(write_desc) = alloc_description(FileDescription {
-                refs: 1,
-                kind: KIND_PIPE,
-                index: pipe_index as u8,
-                handle: tmpfs::Handle::NONE,
-                flags: (O_WRONLY as u8) | extra,
-                offset: 0,
-            }) else {
-                release_description(read_desc);
-                if restore {
-                    interrupts::enable();
-                }
-                INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
-                return -1;
-            };
-            pipes()[pipe_index] = Pipe {
-                used: true,
-                readers: 1,
-                writers: 1,
-                head: 0,
-                tail: 0,
-                len: 0,
-                data: [0; PIPE_BUFFER_SIZE],
-            };
-            let cloexec = a & PIPE_CLOEXEC != 0;
-            open_files()[slot][read_slot] = OpenFd {
-                pid,
-                desc: (read_desc + 1) as u8,
-                cloexec,
-            };
-            open_files()[slot][write_slot] = OpenFd {
-                pid,
-                desc: (write_desc + 1) as u8,
-                cloexec,
-            };
-            let read_fd = (FIRST_FILE_FD + read_slot as u64) as u32;
-            let write_fd = (FIRST_FILE_FD + write_slot as u64) as u32;
-            unsafe {
-                core::ptr::write_unaligned(b as *mut u32, read_fd);
-                core::ptr::write_unaligned((b + 4) as *mut u32, write_fd);
             }
-            PIPE_CALLS.fetch_add(1, Ordering::Relaxed);
-            if restore {
-                interrupts::enable();
+            let result = pipe_create_impl(
+                a & PIPE2_CLOEXEC != 0,
+                a & PIPE2_NONBLOCK != 0,
+                b,
+            );
+            if result == 0 {
+                PIPE2_CALLS.fetch_add(1, Ordering::Relaxed);
             }
-            0
+            result
         }
         SYS_POLL => {
             POLL_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -3972,11 +4258,31 @@ pub fn syscall(
             let timeout_ms = c as u32 as i32;
             poll_wait_impl(a, b as usize, timeout_ms as i64)
         }
+        SYS_PPOLL => {
+            PPOLL_CALLS.fetch_add(1, Ordering::Relaxed);
+            if b > MAX_POLL_FDS as u64 || (b != 0 && !user_writable(a, b * 8)) {
+                INVALID_CALLS.fetch_add(1, Ordering::Relaxed);
+                return -1;
+            }
+            let timeout_ms = c as u32 as i32;
+            poll_wait_impl(a, b as usize, timeout_ms as i64)
+        }
         SYS_EPOLL_CREATE1 => epoll_create_impl(a),
         SYS_EPOLL_CTL => epoll_ctl_impl(a, b, c),
-        SYS_EPOLL_WAIT => epoll_wait_impl(a, b),
+        SYS_EPOLL_WAIT => {
+            EPOLL_WAIT_CALLS.fetch_add(1, Ordering::Relaxed);
+            epoll_wait_impl(a, b)
+        }
+        SYS_EPOLL_PWAIT => {
+            EPOLL_PWAIT_CALLS.fetch_add(1, Ordering::Relaxed);
+            epoll_wait_impl(a, b)
+        }
         SYS_SELECT => {
             SELECT_CALLS.fetch_add(1, Ordering::Relaxed);
+            select_impl(a, b, c)
+        }
+        SYS_PSELECT => {
+            PSELECT_CALLS.fetch_add(1, Ordering::Relaxed);
             select_impl(a, b, c)
         }
         _ => {
@@ -3993,7 +4299,7 @@ pub fn run_selftest() -> bool {
     let slot = match spawn_program("user-test") {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [12/26] user mode           : FAIL ({})", error);
+            println!("  [12/27] user mode           : FAIL ({})", error);
             return false;
         }
     };
@@ -4079,7 +4385,7 @@ pub fn run_selftest() -> bool {
     let passed = main_passed && orphan;
 
     println!(
-        "  [12/26] user mode           : {} (ring 3 ELF, int 0x80, exit {}, {} writes, {} syscalls, {} rejected, helper+child wait {}, wait_status {}, slept {} ticks, clock {}, named spawn {}, files {}/{}/{}, heap {} pages/{} released, orphan {})",
+        "  [12/27] user mode           : {} (ring 3 ELF, int 0x80, exit {}, {} writes, {} syscalls, {} rejected, helper+child wait {}, wait_status {}, slept {} ticks, clock {}, named spawn {}, files {}/{}/{}, heap {} pages/{} released, orphan {})",
         if passed { "PASS" } else { "FAIL" },
         status,
         writes,
@@ -4162,7 +4468,7 @@ pub fn run_fault_selftest() -> bool {
     ) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [15/26] user fault handling  : FAIL ({})", error);
+            println!("  [15/27] user fault handling  : FAIL ({})", error);
             return false;
         }
     };
@@ -4198,7 +4504,7 @@ pub fn run_fault_selftest() -> bool {
         && address_ok;
 
     println!(
-        "  [15/26] user fault handling  : {} (ring-3 #PF vector {}, error {:#x}, ip {:#x}, addr {:#x}, status {}, {}, {}, {})",
+        "  [15/27] user fault handling  : {} (ring-3 #PF vector {}, error {:#x}, ip {:#x}, addr {:#x}, status {}, {}, {}, {})",
         if passed { "PASS" } else { "FAIL" },
         faults.vector,
         faults.error,
@@ -4287,7 +4593,7 @@ pub fn run_protection_selftest() -> bool {
 
     let passed = rodata_ok && guard_ok && nx_ok;
     println!(
-        "  [16/26] user protections    : {} (rodata write {}, guard page {:#x} {}, NX data {})",
+        "  [16/27] user protections    : {} (rodata write {}, guard page {:#x} {}, NX data {})",
         if passed { "PASS" } else { "FAIL" },
         if rodata_ok { "blocked" } else { "error" },
         paging::USER_GUARD_PAGE,
@@ -4312,7 +4618,7 @@ pub fn run_filesystem_selftest() -> bool {
     let slot = match spawn_path("/bin/nano-cat", 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [17/26] initrd ramfs        : FAIL ({})", error);
+            println!("  [17/27] initrd ramfs        : FAIL ({})", error);
             return false;
         }
     };
@@ -4342,7 +4648,7 @@ pub fn run_filesystem_selftest() -> bool {
     let passed = catalog_ok && runtime_ok;
 
     println!(
-        "  [17/26] initrd ramfs        : {} ({} files, {} executables, lookup {}, named spawn exit {}, file open/read/close {}/{}/{}, heap {} pages, {})",
+        "  [17/27] initrd ramfs        : {} ({} files, {} executables, lookup {}, named spawn exit {}, file open/read/close {}/{}/{}, heap {} pages, {})",
         if passed { "PASS" } else { "FAIL" },
         ramfs::catalog().len(),
         ramfs::executable_count(),
@@ -4404,7 +4710,7 @@ pub fn run_tmpfs_selftest() -> bool {
         Ok(slot) => slot,
         Err(error) => {
             tmpfs::mount_reset_defaults();
-            println!("  [18/26] writable tmpfs     : FAIL ({})", error);
+            println!("  [18/27] writable tmpfs     : FAIL ({})", error);
             return false;
         }
     };
@@ -4511,7 +4817,7 @@ pub fn run_tmpfs_selftest() -> bool {
         && cleanup_ok;
 
     println!(
-        "  [18/26] writable tmpfs     : {} (create {}, mkdir {}, rmdir {}, rename {}, truncate {}, writes {}/{} B, seek {}, unlink {}, stat {}, chmod {}, chown {}, utimens {}, mount {}, mount_get {}, snapshot {}/{}/{}, heap released {} pages, overlay {}, exit cleanup {}, {})",
+        "  [18/27] writable tmpfs     : {} (create {}, mkdir {}, rmdir {}, rename {}, truncate {}, writes {}/{} B, seek {}, unlink {}, stat {}, chmod {}, chown {}, utimens {}, mount {}, mount_get {}, snapshot {}/{}/{}, heap released {} pages, overlay {}, exit cleanup {}, {})",
         if passed { "PASS" } else { "FAIL" },
         creates,
         mkdirs,
@@ -4550,7 +4856,7 @@ pub fn run_process_selftest() -> bool {
     let slot = match spawn_path_args("/bin/nano-cat", &extra, 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [19/26] process runtime    : FAIL ({})", error);
+            println!("  [19/27] process runtime    : FAIL ({})", error);
             return false;
         }
     };
@@ -4583,7 +4889,7 @@ pub fn run_process_selftest() -> bool {
         && invalid >= 6;
 
     println!(
-        "  [19/26] process runtime    : {} (argv/env stack, spawnv {}, last argc {}, allocator brk {}, {} pages mapped/{} released, {} rejected, {})",
+        "  [19/27] process runtime    : {} (argv/env stack, spawnv {}, last argc {}, allocator brk {}, {} pages mapped/{} released, {} rejected, {})",
         if passed { "PASS" } else { "FAIL" },
         spawnv,
         last_argc,
@@ -4607,7 +4913,7 @@ pub fn run_descriptor_selftest() -> bool {
     let slot = match spawn_path_args("/bin/nano-cat", &[b"fds"], 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [21/26] shared descriptors  : FAIL ({})", error);
+            println!("  [21/27] shared descriptors  : FAIL ({})", error);
             return false;
         }
     };
@@ -4652,7 +4958,7 @@ pub fn run_descriptor_selftest() -> bool {
         && tmpfs_clean;
 
     println!(
-        "  [21/26] shared descriptors  : {} (ring-3 probe exit {}, fds 3..10, {} dup, {} dup2, {} fcntl, {} inherited, {} close-on-spawn skipped, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
+        "  [21/27] shared descriptors  : {} (ring-3 probe exit {}, fds 3..10, {} dup, {} dup2, {} fcntl, {} inherited, {} close-on-spawn skipped, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
         if passed { "PASS" } else { "FAIL" },
         status,
         dup_calls,
@@ -4680,7 +4986,7 @@ pub fn run_fork_exec_selftest() -> bool {
     let slot = match spawn_path_args("/bin/nano-cat", &[b"forkexec"], 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [22/26] fork and exec        : FAIL ({})", error);
+            println!("  [22/27] fork and exec        : FAIL ({})", error);
             return false;
         }
     };
@@ -4717,7 +5023,7 @@ pub fn run_fork_exec_selftest() -> bool {
         && tmpfs_clean;
 
     println!(
-        "  [22/26] fork and exec        : {} (ring-3 probe exit {}, {} fork, {} exec, {} failed exec rolled back, {} fds inherited by fork, {} cloexec closed on exec, descriptors {}/{} active, tmpfs {}, {})",
+        "  [22/27] fork and exec        : {} (ring-3 probe exit {}, {} fork, {} exec, {} failed exec rolled back, {} fds inherited by fork, {} cloexec closed on exec, descriptors {}/{} active, tmpfs {}, {})",
         if passed { "PASS" } else { "FAIL" },
         status,
         fork_calls,
@@ -4745,7 +5051,7 @@ pub fn run_pipe_selftest() -> bool {
     let slot = match spawn_path_args("/bin/nano-cat", &[b"pipes"], 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [23/26] anonymous pipes    : FAIL ({})", error);
+            println!("  [23/27] anonymous pipes    : FAIL ({})", error);
             return false;
         }
     };
@@ -4803,7 +5109,7 @@ pub fn run_pipe_selftest() -> bool {
         && tmpfs_clean;
 
     println!(
-        "  [23/26] anonymous pipes    : {} (ring-3 probe exit {}, {} pipe, {} read/{} write calls, {} B read/{} B written, {} blocked reads, {} blocked writes, {} EOF reads, {} broken writes, {} would-block, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
+        "  [23/27] anonymous pipes    : {} (ring-3 probe exit {}, {} pipe, {} read/{} write calls, {} B read/{} B written, {} blocked reads, {} blocked writes, {} EOF reads, {} broken writes, {} would-block, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
         if passed { "PASS" } else { "FAIL" },
         status,
         pipe_calls,
@@ -4838,7 +5144,7 @@ pub fn run_poll_selftest() -> bool {
     let slot = match spawn_path_args("/bin/nano-cat", &[b"poll"], 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [24/26] poll readiness      : FAIL ({})", error);
+            println!("  [24/27] poll readiness      : FAIL ({})", error);
             return false;
         }
     };
@@ -4880,7 +5186,7 @@ pub fn run_poll_selftest() -> bool {
         && tmpfs_clean;
 
     println!(
-        "  [24/26] poll readiness      : {} (ring-3 probe exit {}, {} poll, {} blocked, {} timeout, {} ready fds, {} nval, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
+        "  [24/27] poll readiness      : {} (ring-3 probe exit {}, {} poll, {} blocked, {} timeout, {} ready fds, {} nval, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
         if passed { "PASS" } else { "FAIL" },
         status,
         poll_calls,
@@ -4912,7 +5218,7 @@ pub fn run_epoll_selftest() -> bool {
     let slot = match spawn_path_args("/bin/nano-cat", &[b"epoll"], 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [25/26] epoll readiness     : FAIL ({})", error);
+            println!("  [25/27] epoll readiness     : FAIL ({})", error);
             return false;
         }
     };
@@ -4962,7 +5268,7 @@ pub fn run_epoll_selftest() -> bool {
         && tmpfs_clean;
 
     println!(
-        "  [25/26] epoll readiness     : {} (ring-3 probe exit {}, {} create1, {} ctl, {} events, {} blocked, {} timeout, epolls {}/{} active, interests {}/{} active, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
+        "  [25/27] epoll readiness     : {} (ring-3 probe exit {}, {} create1, {} ctl, {} events, {} blocked, {} timeout, epolls {}/{} active, interests {}/{} active, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
         if passed { "PASS" } else { "FAIL" },
         status,
         create_calls,
@@ -4973,7 +5279,7 @@ pub fn run_epoll_selftest() -> bool {
         active_epoll_count(),
         MAX_EPOLLS,
         active_epoll_entries(),
-        MAX_EPOLLS * MAX_EPOLL_ENTRIES,
+        MAX_EPOLL_INTERESTS,
         MAX_PIPES,
         fds_after.active_fds,
         fds_after.active_descriptions,
@@ -4997,7 +5303,7 @@ pub fn run_select_selftest() -> bool {
     let slot = match spawn_path_args("/bin/nano-cat", &[b"select"], 0, false, 0) {
         Ok(slot) => slot,
         Err(error) => {
-            println!("  [26/26] select & epoll modes : FAIL ({})", error);
+            println!("  [26/27] select & epoll modes : FAIL ({})", error);
             return false;
         }
     };
@@ -5055,7 +5361,7 @@ pub fn run_select_selftest() -> bool {
         && tmpfs_clean;
 
     println!(
-        "  [26/26] select & epoll modes : {} (ring-3 probe exit {}, {} select, {} blocked, {} timeout, {} ready bits, {} create1, {} ctl, {} epoll events, epolls {}/{} active, interests {}/{} active, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
+        "  [26/27] select & epoll modes : {} (ring-3 probe exit {}, {} select, {} blocked, {} timeout, {} ready bits, {} create1, {} ctl, {} epoll events, epolls {}/{} active, interests {}/{} active, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
         if passed { "PASS" } else { "FAIL" },
         status,
         select_calls,
@@ -5068,7 +5374,173 @@ pub fn run_select_selftest() -> bool {
         active_epoll_count(),
         MAX_EPOLLS,
         active_epoll_entries(),
-        MAX_EPOLLS * MAX_EPOLL_ENTRIES,
+        MAX_EPOLL_INTERESTS,
+        MAX_PIPES,
+        fds_after.active_fds,
+        fds_after.active_descriptions,
+        peak,
+        MAX_DESCRIPTIONS,
+        if tmpfs_clean { "empty" } else { "not empty" },
+        if reclaimed { "reaped" } else { "not reclaimed" }
+    );
+    passed
+}
+
+/// Self-test 27: Phase 24 I/O expansion.  Runs `/bin/nano-cat io` in ring 3,
+/// covering Linux-flag `SYS_PIPE2`, blocking full-buffer writes across ring
+/// wraps with a forked reader, nonblocking partial writes, `O_NONBLOCK` open
+/// flags, per-pipe 1024..4096-byte ring resizing preserving wrapped content,
+/// `POLLRDHUP`/`EPOLLRDHUP` EOF readiness, the shared 128-node epoll interest
+/// pool (32 interests per instance), and distinct `pselect`/`ppoll`/
+/// `epoll_pwait` entry points.
+pub fn run_io_selftest() -> bool {
+    let before = stats();
+    let fds_before = descriptor_state();
+    let slot = match spawn_path_args("/bin/nano-cat", &[b"io"], 0, false, 0) {
+        Ok(slot) => slot,
+        Err(error) => {
+            println!("  [27/27] pipes, pselect aliases: FAIL ({})", error);
+            return false;
+        }
+    };
+    let joined = task::join(slot, 3000);
+    let info = task::info(slot);
+    let finished = info.map_or(false, |task| task.state == task::State::Finished);
+    let status = task::exit_code(slot);
+    let reclaimed = task::reap(slot);
+
+    let after = stats();
+    let fds_after = descriptor_state();
+    let pipe_calls = after.pipe_calls.wrapping_sub(before.pipe_calls);
+    let pipe2_calls = after.pipe2_calls.wrapping_sub(before.pipe2_calls);
+    let pipe_resize_calls = after
+        .pipe_resize_calls
+        .wrapping_sub(before.pipe_resize_calls);
+    let pipe_read_calls = after
+        .pipe_read_calls
+        .wrapping_sub(before.pipe_read_calls);
+    let pipe_write_calls = after
+        .pipe_write_calls
+        .wrapping_sub(before.pipe_write_calls);
+    let pipe_read_bytes = after
+        .pipe_read_bytes
+        .wrapping_sub(before.pipe_read_bytes);
+    let pipe_write_bytes = after
+        .pipe_write_bytes
+        .wrapping_sub(before.pipe_write_bytes);
+    let pipe_blocked_writes = after
+        .pipe_blocked_writes
+        .wrapping_sub(before.pipe_blocked_writes);
+    let pipe_would_block = after
+        .pipe_would_block
+        .wrapping_sub(before.pipe_would_block);
+    let poll_calls = after.poll_calls.wrapping_sub(before.poll_calls);
+    let ppoll_calls = after.ppoll_calls.wrapping_sub(before.ppoll_calls);
+    let poll_blocked = after.poll_blocked.wrapping_sub(before.poll_blocked);
+    let poll_timeouts = after.poll_timeouts.wrapping_sub(before.poll_timeouts);
+    let poll_ready_fds = after
+        .poll_ready_fds
+        .wrapping_sub(before.poll_ready_fds);
+    let select_calls = after.select_calls.wrapping_sub(before.select_calls);
+    let pselect_calls = after.pselect_calls.wrapping_sub(before.pselect_calls);
+    let select_blocked = after.select_blocked.wrapping_sub(before.select_blocked);
+    let select_timeouts = after
+        .select_timeouts
+        .wrapping_sub(before.select_timeouts);
+    let select_ready_fds = after
+        .select_ready_fds
+        .wrapping_sub(before.select_ready_fds);
+    let epoll_create_calls = after
+        .epoll_create_calls
+        .wrapping_sub(before.epoll_create_calls);
+    let epoll_ctl_successes = after
+        .epoll_ctl_successes
+        .wrapping_sub(before.epoll_ctl_successes);
+    let epoll_ready_events = after
+        .epoll_ready_events
+        .wrapping_sub(before.epoll_ready_events);
+    let epoll_wait_calls = after
+        .epoll_wait_calls
+        .wrapping_sub(before.epoll_wait_calls);
+    let epoll_pwait_calls = after
+        .epoll_pwait_calls
+        .wrapping_sub(before.epoll_pwait_calls);
+    let epoll_blocked = after.epoll_blocked.wrapping_sub(before.epoll_blocked);
+    let epoll_timeouts = after.epoll_timeouts.wrapping_sub(before.epoll_timeouts);
+    let tmpfs_clean = crate::tmpfs::count() == 0
+        && crate::tmpfs::total_bytes() == 0
+        && crate::tmpfs::unlinked_count() == 0
+        && crate::tmpfs::validate();
+    let peak = if fds_after.peak_descriptions > fds_before.peak_descriptions {
+        fds_after.peak_descriptions
+    } else {
+        fds_before.peak_descriptions
+    };
+    let passed = joined
+        && finished
+        && reclaimed
+        && status == 15
+        && pipe_calls == 3
+        && pipe2_calls == 2
+        && pipe_resize_calls == 3
+        && pipe_read_calls == 10
+        && pipe_write_calls == 11
+        && pipe_read_bytes == 7354
+        && pipe_write_bytes == 7354
+        && pipe_blocked_writes == 2
+        && pipe_would_block == 1
+        && poll_calls == 0
+        && ppoll_calls == 5
+        && poll_blocked == 1
+        && poll_timeouts == 1
+        && poll_ready_fds == 4
+        && select_calls == 0
+        && pselect_calls == 3
+        && select_blocked == 1
+        && select_timeouts == 1
+        && select_ready_fds == 2
+        && epoll_create_calls == 6
+        && epoll_ctl_successes == 132
+        && epoll_ready_events == 19
+        && epoll_wait_calls == 2
+        && epoll_pwait_calls == 4
+        && epoll_blocked == 1
+        && epoll_timeouts == 1
+        && active_epoll_count() == 0
+        && active_epoll_entries() == 0
+        && active_pipe_count() == 0
+        && fds_after.active_fds == 0
+        && fds_after.active_descriptions == 0
+        && peak >= 38
+        && tmpfs_clean;
+
+    println!(
+        "  [27/27] pipes, pselect aliases: {} (ring-3 probe exit {}, {} pipe, {} pipe2, {} resize, {} read ({} B)/{} write ({} B), {} blocked writes, {} would-block, {} ppoll, {} poll timeout, {} pselect, {} select timeout, {} create1, {} ctl, {} epoll events, {} wait/{} pwait, {} epoll timeout, epolls {}/{} active, interests {}/{} active, pipes 0/{} active, descriptors {}/{} active, peak {} of {}, tmpfs {}, {})",
+        if passed { "PASS" } else { "FAIL" },
+        status,
+        pipe_calls,
+        pipe2_calls,
+        pipe_resize_calls,
+        pipe_read_calls,
+        pipe_read_bytes,
+        pipe_write_calls,
+        pipe_write_bytes,
+        pipe_blocked_writes,
+        pipe_would_block,
+        ppoll_calls,
+        poll_timeouts,
+        pselect_calls,
+        select_timeouts,
+        epoll_create_calls,
+        epoll_ctl_successes,
+        epoll_ready_events,
+        epoll_wait_calls,
+        epoll_pwait_calls,
+        epoll_timeouts,
+        active_epoll_count(),
+        MAX_EPOLLS,
+        active_epoll_entries(),
+        MAX_EPOLL_INTERESTS,
         MAX_PIPES,
         fds_after.active_fds,
         fds_after.active_descriptions,
@@ -5297,7 +5769,7 @@ pub fn run_store_selftest() -> bool {
     if disk_present {
         let store_stats = crate::store::status();
         println!(
-            "  [20/26] persistent store     : {} (CRC32 {:#010x}, ATA {} sectors, slots {}, snapshots {}/{} B, verify ok, restore a/b ok, corrupt payload rejected, backup recovered, ring-3 probe exit {}, save {} load {} verify {} delete {} status {}, format denied, store {} save/{} load, tmpfs {})",
+            "  [20/27] persistent store     : {} (CRC32 {:#010x}, ATA {} sectors, slots {}, snapshots {}/{} B, verify ok, restore a/b ok, corrupt payload rejected, backup recovered, ring-3 probe exit {}, save {} load {} verify {} delete {} status {}, format denied, store {} save/{} load, tmpfs {})",
             if passed { "PASS" } else { "FAIL" },
             crc_vector,
             disk_sectors,
@@ -5316,7 +5788,7 @@ pub fn run_store_selftest() -> bool {
         );
     } else {
         println!(
-            "  [20/26] persistent store     : {} (CRC32 {:#010x}, no ATA disk: kernel ops skipped, ring-3 probe exit {}, save {} load {} verify {} delete {} status {}, format denied, tmpfs {})",
+            "  [20/27] persistent store     : {} (CRC32 {:#010x}, no ATA disk: kernel ops skipped, ring-3 probe exit {}, save {} load {} verify {} delete {} status {}, format denied, tmpfs {})",
             if passed { "PASS" } else { "FAIL" },
             crc_vector,
             probe_status,

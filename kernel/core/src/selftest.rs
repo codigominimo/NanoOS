@@ -15,7 +15,10 @@
 //! blocking/nonblocking I/O, EOF, broken-pipe failures and descriptor sharing,
 //! and descriptor readiness multiplexing with `SYS_POLL`, Linux-style
 //! `SYS_EPOLL_CREATE1`/`SYS_EPOLL_CTL`/`SYS_EPOLL_WAIT` readiness objects,
-//! `SYS_SELECT` fd-set bitmaps and epoll edge-triggered/one-shot modes.
+//! `SYS_SELECT` fd-set bitmaps and epoll edge-triggered/one-shot modes, plus
+//! Linux-flag `SYS_PIPE2`, resizable pipe rings, blocking full-buffer writes,
+//! dynamically pooled epoll interests and `pselect`/`ppoll`/`epoll_pwait`
+//! readiness aliases.
 
 use crate::interrupts;
 use crate::console;
@@ -28,7 +31,7 @@ pub fn run(frame_selftest: fn() -> bool, paging_selftest: fn() -> bool) -> bool 
 
     let timer = interrupts::wait_ticks(5);
     println!(
-        "  [1/26] {:<20}: {}",
+        "  [1/27] {:<20}: {}",
         interrupts::timer_name(),
         if timer {
             "PASS (5 ticks observed)"
@@ -39,7 +42,7 @@ pub fn run(frame_selftest: fn() -> bool, paging_selftest: fn() -> bool) -> bool 
 
     let breakpoint = interrupts::test_breakpoint();
     println!(
-        "  [2/26] IDT breakpoint      : {}",
+        "  [2/27] IDT breakpoint      : {}",
         if breakpoint {
             "PASS (int3 returned)"
         } else {
@@ -72,6 +75,7 @@ pub fn run(frame_selftest: fn() -> bool, paging_selftest: fn() -> bool) -> bool 
     let poll = crate::user::run_poll_selftest();
     let epoll = crate::user::run_epoll_selftest();
     let select = crate::user::run_select_selftest();
+    let io = crate::user::run_io_selftest();
 
     timer
         && breakpoint
@@ -99,4 +103,5 @@ pub fn run(frame_selftest: fn() -> bool, paging_selftest: fn() -> bool) -> bool 
         && poll
         && epoll
         && select
+        && io
 }
