@@ -4,26 +4,33 @@ version = 4
 
 [[package]]
 name = "nano-core"
-version = "0.24.0"
+version = "0.25.0"
+dependencies = [
+ "nano-module",
+]
 
 [[package]]
 name = "nano-image-builder"
-version = "0.24.0"
+version = "0.25.0"
 
 [[package]]
 name = "nano-kernel-legacy"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "nano-core",
 ]
 
 [[package]]
 name = "nano-kernel-modern"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "nano-core",
 ]
 
 [[package]]
+name = "nano-module"
+version = "0.25.0"
+
+[[package]]
 name = "nano-user"
-version = "0.24.0"
+version = "0.25.0"

@@ -66,7 +66,7 @@ pub extern "C" fn kernel_main() -> ! {
     boot::print_banner("Modern", "x86-64 (64-bit)");
     boot::print_key_value("Arch", "x86-64 / AMD64 (64-bit)");
     boot::print_key_value("Boot", "Limine protocol (base revision 6)");
-    boot::print_key_value("Kernel", "Nano Core 0.24.0");
+    boot::print_key_value("Kernel", "Nano Core 0.25.0");
     boot::print_key_value(
         "Display",
         if framebuffer_ready {
@@ -123,8 +123,8 @@ pub extern "C" fn kernel_main() -> ! {
     }
     heap::print_stats();
 
-    boot::print_section("Persistent snapshot store");
-    nano_core::store::print_status();
+    boot::print_section("Hardware detection");
+    nano_core::modules::detect(framebuffer_ready);
 
     boot::print_section("Timer and interrupt controller");
     let apic = interrupts::init_apic_timer();
@@ -185,29 +185,17 @@ pub extern "C" fn kernel_main() -> ! {
         println!("[ERROR] could not create the shell task");
         nano_core::halt();
     }
-    if framebuffer_ready && task::spawn("gui", gui_entry).is_none() {
-        println!("[WARN] could not create the GUI task; windows will not refresh");
+
+    boot::print_section("Modules");
+    nano_core::modules::activate(limine::cmdline().unwrap_or(""));
+    if nano_core::modules::active("core.store") {
+        nano_core::store::print_status();
     }
 
     println!();
-    println!("Nano OS Phase 24 ready");
+    println!("Nano OS Phase 25 ready");
     println!("Type 'help' for commands. Serial console is COM1 (115200 8N1).");
     task::start()
-}
-
-/// Background GUI task: drain pointer/key events every tick, recompose the
-/// status windows ten times a second and leave the CPU to the idle task while
-/// sleeping between frames.
-fn gui_entry() {
-    let mut ticks = 0u32;
-    loop {
-        task::sleep_ticks(1);
-        nano_core::framebuffer::poll_input();
-        ticks = ticks.wrapping_add(1);
-        if ticks % 10 == 0 {
-            nano_core::framebuffer::refresh();
-        }
-    }
 }
 
 /// Hand the Limine framebuffer to the text console.  Returns false when the

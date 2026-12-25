@@ -169,6 +169,8 @@ static mut STATE: State = State {
 };
 
 static LOCK: AtomicBool = AtomicBool::new(false);
+/// Set by the `core.store` module.
+static ENABLED: AtomicBool = AtomicBool::new(false);
 static FORMATS: AtomicU32 = AtomicU32::new(0);
 static SAVES: AtomicU32 = AtomicU32::new(0);
 static LOADS: AtomicU32 = AtomicU32::new(0);
@@ -189,6 +191,21 @@ fn lock() {
 
 fn unlock() {
     LOCK.store(false, Ordering::Release);
+}
+
+/// Start or stop the store.  The cached superblock is dropped either way.
+pub fn set_enabled(enabled: bool) {
+    lock();
+    ENABLED.store(enabled, Ordering::Release);
+    unsafe {
+        (*ptr::addr_of_mut!(STATE)).loaded = false;
+    }
+    unlock();
+}
+
+/// The disk as seen by the store: none while the module is stopped.
+fn disk_present() -> bool {
+    ENABLED.load(Ordering::Acquire) && ata::present()
 }
 
 fn now_seconds() -> u32 {
@@ -375,7 +392,7 @@ fn persist_superblock(superblock: &Superblock) -> bool {
 }
 
 fn usable_disk_sectors() -> Option<u32> {
-    let info = ata::info()?;
+    let info = if disk_present() { ata::info()? } else { return None };
     if info.sectors < REQUIRED_SECTORS as u64 {
         return None;
     }
@@ -395,7 +412,7 @@ unsafe fn ensure_loaded_locked() -> bool {
     let Some(disk_sectors) = usable_disk_sectors() else {
         return false;
     };
-    if !ata::present() {
+    if !disk_present() {
         return false;
     }
     let mut primary_raw = [0u8; SECTOR_SIZE];
@@ -490,8 +507,8 @@ pub fn status() -> StoreStatus {
     unsafe {
         ensure_loaded_locked();
     }
-    let present = ata::present();
-    let disk_sectors = ata::info().map_or(0, |info| info.sectors);
+    let present = disk_present();
+    let disk_sectors = if present { ata::info().map_or(0, |info| info.sectors) } else { 0 };
     let formatted = unsafe { (*state).formatted };
     let recovered = unsafe { (*state).recovered };
     let superblock = unsafe { (*state).superblock };
@@ -539,7 +556,7 @@ pub fn reload() -> bool {
 pub fn format() -> Result<(), StoreError> {
     lock();
     let result = (|| -> Result<(), StoreError> {
-        if !ata::present() {
+        if !disk_present() {
             return Err(StoreError::NoDisk);
         }
         let Some(disk_sectors) = usable_disk_sectors() else {
@@ -582,7 +599,7 @@ pub fn save(name: &str) -> Result<Saved, StoreError> {
     lock();
     let result = (|| -> Result<Saved, StoreError> {
         let state = ptr::addr_of_mut!(STATE);
-        if !ata::present() {
+        if !disk_present() {
             return Err(StoreError::NoDisk);
         }
         if !unsafe { ensure_loaded_locked() } {
@@ -699,7 +716,7 @@ pub fn verify(name: &str) -> Result<Verified, StoreError> {
     lock();
     let result = (|| -> Result<Verified, StoreError> {
         let state = ptr::addr_of_mut!(STATE);
-        if !ata::present() {
+        if !disk_present() {
             return Err(StoreError::NoDisk);
         }
         if !unsafe { ensure_loaded_locked() } {
@@ -750,7 +767,7 @@ pub fn load(name: &str) -> Result<Loaded, StoreError> {
     lock();
     let result = (|| -> Result<Loaded, StoreError> {
         let state = ptr::addr_of_mut!(STATE);
-        if !ata::present() {
+        if !disk_present() {
             return Err(StoreError::NoDisk);
         }
         if !unsafe { ensure_loaded_locked() } {
@@ -803,7 +820,7 @@ pub fn delete(name: &str) -> Result<usize, StoreError> {
     lock();
     let result = (|| -> Result<usize, StoreError> {
         let state = ptr::addr_of_mut!(STATE);
-        if !ata::present() {
+        if !disk_present() {
             return Err(StoreError::NoDisk);
         }
         if !unsafe { ensure_loaded_locked() } {

@@ -1,0 +1,9 @@
+nmod 1
+name desktop
+version 0.1.0
+kind macro
+arch x86_64
+activation boot
+unload safe
+requires desktop.windows>=0.1.0
+summary Graphical desktop profile

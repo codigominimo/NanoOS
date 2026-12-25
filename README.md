@@ -4,12 +4,15 @@ Nano OS is a bare-metal operating system written in Rust. It does not use
 Linux, libc, an interpreter, or a hosted runtime: each kernel is a `no_std`
 ELF image booted directly by firmware through a small bootloader.
 
-**Current milestone: Phase 24 complete - Linux-flag `SYS_PIPE2`, blocking
-full-buffer pipe writes across ring wraps, per-pipe 1..4 KiB resizable rings,
-pooled epoll interests (32 per instance over a shared 128-node pool),
-`POLLRDHUP`/`EPOLLRDHUP` EOF readiness and distinct
-`pselect`/`ppoll`/`epoll_pwait` entry points, with a 27-check self-test
-verified on Legacy BIOS, Modern BIOS and Modern UEFI.**
+**Current milestone: Phase 25 - PCI hardware detection, versioned module
+manifests (`nmod 1`), dependency resolution and the first macromodule,
+`desktop`, tested in QEMU.** The kernel selects modules from the detected
+hardware; `hw`, `modules` and `module info|install|remove|start|stop` manage
+them. The selection lives in memory only and all module code is still linked
+into the kernel image. See [docs/phase25-report.md](docs/phase25-report.md)
+and [docs/architecture.md](docs/architecture.md).
+
+The sections below describe Phase 24, which Phase 25 keeps unchanged.
 
 Phase 24 keeps the two independently built kernels and two bootable ISO images:
 
@@ -735,7 +738,11 @@ Cargo.toml                  Workspace (host image builder is the default member)
 rust-toolchain.toml         Pinned nightly + rust-src
 .cargo/config.toml          Per-target linker flags, linker scripts, code models
 
+kernel/module/              nano-module: portable manifests, PCI scan and module registry (host tested)
+modules/                    Module manifests (.nmod) embedded in the kernel image
 kernel/core/                nano-core
+  src/modules.rs            Kernel side of the module registry and hw/module commands
+  src/pci.rs                PCI configuration access through ports 0xCF8/0xCFC
   build.rs                  Copies nano-user, nano-helper and nano-cat ELFs into OUT_DIR
   src/ata.rs                Polled ATA PIO primary-master driver (IDENTIFY/read/write/flush, bounded waits)
   src/crc32.rs              IEEE 802.3 CRC-32 (reflected 0xEDB88320)
@@ -1592,7 +1599,10 @@ Additional measured results from the fresh Phase 24 logs:
   `docs/phase23-report.md`, `docs/phase24-report.md` and earlier reports for
   consolidated limitation lists.
 
-## Recommended next task: Phase 25
+## Recommended next task: Phase 26
+
+The module roadmap (installer, signed packages, updates) is in
+[docs/architecture.md](docs/architecture.md). Kernel work that is also open:
 
 1. **Storage hardening:** support secondary ATA channel/LBA48 geometry or
    AHCI, multiple disks and partitions, a small persistent filesystem or

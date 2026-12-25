@@ -1,0 +1,11 @@
+nmod 1
+name base.video
+version 0.1.0
+kind base
+arch i686 x86_64
+activation boot
+unload never
+provides console@1
+match platform pc
+match pci class=03
+summary Boot console on the firmware-configured display

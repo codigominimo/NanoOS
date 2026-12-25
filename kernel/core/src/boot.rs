@@ -7,7 +7,7 @@ pub fn print_banner(edition: &str, architecture: &str) {
     println!("============================================================");
     println!("  Nano OS {}", VERSION);
     println!("  {} / {}", edition, architecture);
-    println!("  Phase 24 - pipe2, resizable pipe rings, pooled epoll interests and pselect/ppoll/epoll_pwait");
+    println!("  Phase 25 - hardware detection, module manifests, dependency resolution and the desktop macromodule");
     println!("============================================================");
     println!();
 }

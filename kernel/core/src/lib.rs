@@ -24,8 +24,10 @@ pub mod input;
 pub mod interrupts;
 pub mod keyboard;
 pub mod memory;
+pub mod modules;
 pub mod mouse;
 pub mod paging;
+pub mod pci;
 pub mod port;
 pub mod ramfs;
 pub mod rtc;
@@ -41,7 +43,7 @@ use core::panic::PanicInfo;
 
 /// Human readable Nano OS version.  Kept in one place so both kernels report
 /// exactly the same value.
-pub const VERSION: &str = "0.24.0";
+pub const VERSION: &str = "0.25.0";
 
 /// Stop the CPU forever.  Interrupts are disabled first so an interrupt cannot
 /// wake the halted core.  Any queued serial bytes are flushed synchronously
