@@ -607,7 +607,7 @@ fn draw_header(screen: &Screen) {
     screen.fill(Rect::new(0, 0, screen.width, HEADER_HEIGHT), background);
 
     let mut line = Line::EMPTY;
-    line.push_str("Nano OS 0.28.0   |   Nano GUI windows + pointer + keys   |   Modern x86-64   |   ");
+    line.push_str("Nano OS 0.29.0   |   Nano GUI windows + pointer + keys   |   Modern x86-64   |   ");
     line.push_usize(WINDOW_COUNT);
     line.push_str(" windows");
     screen.draw_text(
@@ -1050,7 +1050,7 @@ extern "C" fn init() -> bool {
 
     screen.windows[CONSOLE_WINDOW] = build_window(
         Rect::new(MARGIN, area_y, console_width, area_height),
-        "Console - Nano Core 0.28.0",
+        "Console - Nano Core 0.29.0",
     );
     screen.windows[SYSTEM_WINDOW] = build_window(
         Rect::new(right_x, area_y, right_width, system_height),

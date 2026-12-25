@@ -5,6 +5,7 @@ members = [
     "kernel/legacy",
     "kernel/module",
     "kernel/desktop",
+    "kernel/tool-crc32",
     "kernel/modern",
     "kernel/user",
     "tools/image-builder",
@@ -12,7 +13,7 @@ members = [
 default-members = ["tools/image-builder"]
 
 [workspace.package]
-version = "0.28.0"
+version = "0.29.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 

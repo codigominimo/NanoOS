@@ -21,7 +21,7 @@ use crate::{ata, heap, paging, println};
 /// First bytes of a module file.
 pub const MAGIC: &[u8; 4] = image::MAGIC;
 /// Modules must be signed with the key this kernel was built with.
-const KEY: &[u8; 32] = include_bytes!(concat!(env!("OUT_DIR"), "/module-key.pub"));
+pub(crate) const KEY: &[u8; 32] = include_bytes!(concat!(env!("OUT_DIR"), "/module-key.pub"));
 /// Its own top-level slot, so every later address space inherits it.
 const BASE: u64 = 0xFFFF_C000_0000_0000;
 
@@ -194,19 +194,25 @@ fn data_flags() -> u64 {
     }
 }
 
-fn release(pages: usize) {
+/// Where the package module of disk slot `index` is mapped, clear of the
+/// desktop and of each other: a module is at most 1 MiB.
+pub(crate) fn tool_base(index: usize) -> u64 {
+    BASE + (index as u64 + 1) * 0x20_0000
+}
+
+pub(crate) fn release(base: u64, pages: usize) {
     for index in 0..pages {
-        if let Some(frame) = paging::unmap_page(BASE + (index * PAGE) as u64) {
+        if let Some(frame) = paging::unmap_page(base + (index * PAGE) as u64) {
             paging::deallocate_frame(frame);
         }
     }
 }
 
 /// Map, copy and relocate a parsed module; returns the pages used.
-fn place(module: &image::Module<'_>) -> Result<usize, &'static str> {
+pub(crate) fn place(base: u64, module: &image::Module<'_>) -> Result<usize, &'static str> {
     let pages = module.memory.div_ceil(PAGE);
     for index in 0..pages {
-        let address = BASE + (index * PAGE) as u64;
+        let address = base + (index * PAGE) as u64;
         let mapped = paging::allocate_frame().is_some_and(|frame| {
             let mapped = paging::map_page(address, frame, data_flags());
             if !mapped {
@@ -215,35 +221,35 @@ fn place(module: &image::Module<'_>) -> Result<usize, &'static str> {
             mapped
         });
         if !mapped {
-            release(index);
+            release(base, index);
             return Err("not enough memory for the module");
         }
     }
     // The pages above are mapped writable and cover `module.memory` bytes;
     // `image::parse` keeps the data and relocations inside them.
     unsafe {
-        let base = BASE as *mut u8;
-        ptr::write_bytes(base, 0, pages * PAGE);
-        ptr::copy_nonoverlapping(module.data.as_ptr(), base, module.data.len());
+        let start = base as *mut u8;
+        ptr::write_bytes(start, 0, pages * PAGE);
+        ptr::copy_nonoverlapping(module.data.as_ptr(), start, module.data.len());
         for offset in module.relocations() {
-            let slot = base.add(offset).cast::<u64>();
-            slot.write_unaligned(slot.read_unaligned().wrapping_add(BASE));
+            let slot = start.add(offset).cast::<u64>();
+            slot.write_unaligned(slot.read_unaligned().wrapping_add(base));
         }
     }
     // Code becomes read-only and executable.
     for index in 0..module.text / PAGE {
-        let address = BASE + (index * PAGE) as u64;
+        let address = base + (index * PAGE) as u64;
         let remapped = paging::translate(address)
             .is_some_and(|frame| paging::map_page(address, frame, 0));
         if !remapped {
-            release(pages);
+            release(base, pages);
             return Err("cannot protect the module code");
         }
     }
     Ok(pages)
 }
 
-fn read_sectors(first: u32, out: &mut [u8]) -> bool {
+pub(crate) fn read_sectors(first: u32, out: &mut [u8]) -> bool {
     out.chunks_mut(SECTOR).enumerate().all(|(index, chunk)| {
         let mut sector = [0; SECTOR];
         let read = ata::read_sector(first + index as u32, &mut sector);
@@ -297,14 +303,14 @@ pub fn load() -> Result<(), &'static str> {
     }
     let (pages, entry) = with_file(|file| {
         let module = image::parse(file, KEY).map_err(|error| error.message())?;
-        Ok((place(&module)?, module.entry))
+        Ok((place(BASE, &module)?, module.entry))
     })?;
     // `parse` checked that the entry is inside the executable pages, and the
     // file was produced for this ABI version.
     let entry: nano_module::abi::Entry = unsafe { core::mem::transmute(BASE + entry as u64) };
     let mut api = core::mem::MaybeUninit::<ModuleApi>::uninit();
     if !entry(&API, api.as_mut_ptr()) {
-        release(pages);
+        release(BASE, pages);
         return Err("the module rejected the kernel ABI");
     }
     // A true result means the module filled in the table.
@@ -321,7 +327,7 @@ pub fn load() -> Result<(), &'static str> {
         started
     };
     if !started {
-        release(pages);
+        release(BASE, pages);
         return Err("the screen is too small for the desktop");
     }
     println!("  Module      : desktop.windows loaded, {} KiB", pages * PAGE / 1024);
@@ -340,7 +346,7 @@ pub fn unload() {
         framebuffer::reset_console_area();
         unsafe { *ptr::addr_of!(PAGES) }
     };
-    release(pages);
+    release(BASE, pages);
 }
 
 // Calls into the module ---------------------------------------------------

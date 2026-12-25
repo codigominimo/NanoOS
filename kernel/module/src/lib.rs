@@ -14,6 +14,7 @@ pub mod ed25519;
 pub mod image;
 pub mod layout;
 pub mod manifest;
+pub mod package;
 pub mod pci;
 pub mod registry;
 pub mod sha512;

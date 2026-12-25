@@ -30,6 +30,12 @@ static CATALOG: &[&str] = &[
     include_str!("../../../modules/desktop.nmod"),
 ];
 
+/// The built-in manifests followed by those of local packages.
+#[cfg(target_arch = "x86_64")]
+const MAX_CATALOG: usize = 16;
+#[cfg(target_arch = "x86_64")]
+static mut FULL_CATALOG: [&str; MAX_CATALOG] = [""; MAX_CATALOG];
+
 const MAX_DEVICES: usize = 32;
 const MAX_PLATFORM: usize = 3;
 
@@ -128,6 +134,8 @@ pub fn activate(command_line: &str) {
     };
     let mut runtime = KernelRuntime;
     registry.activate(&mut runtime, |error| println!("  [WARN] {}", error));
+    // The disk driver is up now; the saved selection may name a package.
+    add_packages(registry);
 
     let mut saved = [0; 512];
     let macros = match crate::installer::load_selection(&mut saved) {
@@ -152,6 +160,33 @@ pub fn activate(command_line: &str) {
         registry.active_count()
     );
 }
+
+#[cfg(target_arch = "x86_64")]
+fn add_packages(registry: &mut Registry<'static>) {
+    let mut length = CATALOG.len();
+    // Only this boot-time function writes the array, and only past the part
+    // the registry already borrows.
+    let full = ptr::addr_of_mut!(FULL_CATALOG).cast::<&'static str>();
+    for (index, &text) in CATALOG.iter().enumerate() {
+        unsafe { full.add(index).write(text) };
+    }
+    crate::packages::scan(|manifest| {
+        if length == MAX_CATALOG {
+            return;
+        }
+        let grown = unsafe {
+            full.add(length).write(manifest);
+            core::slice::from_raw_parts(full, length + 1)
+        };
+        match registry.extend(grown) {
+            Ok(()) => length += 1,
+            Err(error) => println!("  [WARN] package refused: {}", error),
+        }
+    });
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn add_packages(_registry: &mut Registry<'static>) {}
 
 /// The modules chosen by the boot profile or the user, comma separated.
 /// None if the list does not fit in uffer.
@@ -205,6 +240,9 @@ impl Runtime for KernelRuntime {
                 Ok(())
             }
             "desktop.windows" => desktop::start(),
+            #[cfg(target_arch = "x86_64")]
+            _ => crate::packages::start(name),
+            #[cfg(not(target_arch = "x86_64"))]
             _ => Err("no code for this module in the image"),
         }
     }
@@ -220,6 +258,9 @@ impl Runtime for KernelRuntime {
                 Ok(())
             }
             "desktop.windows" => desktop::stop(),
+            #[cfg(target_arch = "x86_64")]
+            _ => crate::packages::stop(name),
+            #[cfg(not(target_arch = "x86_64"))]
             _ => Err("module has no stop routine"),
         }
     }

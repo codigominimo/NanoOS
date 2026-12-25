@@ -55,6 +55,7 @@ try {
     # The loadable desktop module: position independent, packed later.
     $env:RUSTFLAGS = "-C linker=rust-lld -C link-arg=-nostdlib -C link-arg=-Tkernel/desktop/linker.ld -C link-arg=-pie -C link-arg=--no-dynamic-linker -C link-arg=-zmax-page-size=0x1000 -C link-arg=-znorelro -C relocation-model=pic -C code-model=small"
     Invoke-Cargo (@("build", "-p", "nano-desktop", "--target", "x86_64-unknown-none") + $buildArgs)
+    Invoke-Cargo (@("build", "-p", "nano-tool-crc32", "--target", "x86_64-unknown-none") + $buildArgs)
     Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
 
     Invoke-Cargo (@("build", "-p", "nano-image-builder") + $(if ($cargoProfileArg) { @($cargoProfileArg) } else { @() }))
@@ -111,6 +112,11 @@ try {
     $desktopModule = Join-Path $buildRoot "modern\DESKTOP.NKO"
     & $imageBuilder pack-module (Join-Path $Root "target\x86_64-unknown-none\$targetProfileDir\nano-desktop") $desktopModule $seedFile
     if ($LASTEXITCODE -ne 0) { throw "module packing failed" }
+    # Packages are not part of any image; they are copied to installed disks.
+    $packageDir = Join-Path $distRoot "packages"
+    New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
+    & $imageBuilder make-package (Join-Path $Root "modules\packages\tool.crc32.nmod") (Join-Path $Root "target\x86_64-unknown-none\$targetProfileDir\nano-tool-crc32") $seedFile (Join-Path $packageDir "tool.crc32.npk")
+    if ($LASTEXITCODE -ne 0) { throw "packaging failed" }
     Copy-Item $desktopModule (Join-Path $modernIsoRoot "DESKTOP.NKO")
     Copy-Item $desktopModule (Join-Path $modernEfiRoot "DESKTOP.NKO")
 

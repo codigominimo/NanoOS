@@ -122,6 +122,20 @@ El kernel solo carga módulos con una firma Ed25519 válida. La primera
 compilación genera una clave de desarrollo en `keys/` (fuera de git); un kernel
 solo acepta los módulos firmados con la clave con la que se compiló.
 
+### Paquetes locales
+
+Un paquete (`.npk`) añade un módulo `tool.*` que no viene en la imagen. Va
+firmado y se copia a un disco ya instalado:
+
+```powershell
+target\release\nano-image-builder.exe add-package $disk dist\packages\tool.crc32.npk
+```
+
+```text
+nano> module install tool.crc32
+nano> run tool.crc32 123456789
+```
+
 ## Requisitos
 
 - Windows 10/11 con PowerShell 5.1 o posterior (el anfitrión probado).
@@ -219,6 +233,7 @@ el almacén, la selección de módulos y el archivo del escritorio.
 | Entrada y pantalla | `display`, `keyboard`, `input`, `mouse`, `gui` |
 | Archivos | `ramfs`, `tmpfs [status\|write RUTA TEXTO\|read RUTA\|rm RUTA]`, `mounts`, `snapshot [status\|save\|restore\|discard]` |
 | Persistencia | `store [status\|list\|format\|save N\|load N\|verify N\|delete N]` |
+| Paquetes | `run NOMBRE TEXTO` |
 | Pruebas y control | `user`, `selftest`, `alloc`, `yield`, `sleep`, `exit` |
 
 ## Pruebas
@@ -248,6 +263,7 @@ cargo test -p nano-module -p nano-image-builder --release
 | `kernel/legacy/`, `kernel/modern/` | Punto de entrada de cada edición |
 | `kernel/module/` | Manifiestos, registro de módulos, ABI y formatos; portable y probado en el anfitrión |
 | `kernel/desktop/` | Gestor de ventanas, compilado como módulo cargable |
+| `kernel/tool-crc32/` | Herramienta de ejemplo que se distribuye como paquete |
 | `kernel/user/` | Programas de anillo 3 |
 | `modules/` | Manifiestos `.nmod` |
 | `boot/` | Limine y su configuración |
@@ -261,11 +277,11 @@ Compilación `release`:
 
 | Elemento | Bytes |
 |---|---:|
-| Kernel x86-64 | 413 720 |
+| Kernel x86-64 | 422 168 |
 | Kernel i686 | 379 528 |
 | Módulo del escritorio | 19 104 |
-| `NanoOS-Modern.iso` | 9 566 208 |
-| `NanoOS-Installer.iso` | 26 343 424 |
+| `NanoOS-Modern.iso` | 9 574 400 |
+| `NanoOS-Installer.iso` | 26 351 616 |
 
 En memoria, el escritorio ocupa 40 KiB del módulo más 16 KiB de pila de su
 tarea; quitarlo los libera.
@@ -276,7 +292,8 @@ Lo que sigue son **planes**, no funciones existentes. El orden pone el
 almacenamiento y la firma antes de la red: sin ellos no se puede instalar "solo
 lo necesario" desde fuera de la imagen.
 
-1. **Paquetes locales firmados.** Instalar módulos que no vienen con la imagen.
+1. **Paquetes.** Instalarlos desde dentro del sistema, actualizarlos y aislar
+   su código.
 2. **Actualizaciones atómicas y recuperación.** Poder volver a la versión
    anterior si una actualización se interrumpe.
 3. **Más hardware.** AHCI y virtio para disco y red.

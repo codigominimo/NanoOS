@@ -141,3 +141,7 @@ pub struct ModuleApi {
 /// The function at a module's entry point.  Returns false if it cannot run
 /// against the offered ABI.
 pub type Entry = extern "C" fn(*const KernelApi, *mut ModuleApi) -> bool;
+
+/// Entry of a `tool.*` module: text in, text out, no kernel services.  Returns
+/// the number of bytes written to the output.
+pub type ToolEntry = extern "C" fn(*const u8, usize, *mut u8, usize) -> usize;

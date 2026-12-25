@@ -8,6 +8,7 @@
 mod fat16;
 mod iso9660;
 mod pack;
+mod package;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -185,6 +186,10 @@ fn run() -> Result<(), String> {
     match words.as_slice() {
         ["pack-module", input, output, seed] => return pack_module(input, output, seed),
         ["public-key", seed, output] => return write_public_key(seed, output),
+        ["make-package", manifest, elf, seed, output] => {
+            return package::make(manifest, elf, &read_seed(seed)?, output)
+        }
+        ["add-package", disk, file] => return package::add(disk, file),
         _ => {}
     }
     let args = parse_args()?;

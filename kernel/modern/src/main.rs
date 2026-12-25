@@ -66,7 +66,7 @@ pub extern "C" fn kernel_main() -> ! {
     boot::print_banner("Modern", "x86-64 (64-bit)");
     boot::print_key_value("Arch", "x86-64 / AMD64 (64-bit)");
     boot::print_key_value("Boot", "Limine protocol (base revision 6)");
-    boot::print_key_value("Kernel", "Nano Core 0.28.0");
+    boot::print_key_value("Kernel", "Nano Core 0.29.0");
     boot::print_key_value(
         "Display",
         if framebuffer_ready {
@@ -200,7 +200,7 @@ pub extern "C" fn kernel_main() -> ! {
     }
 
     println!();
-    println!("Nano OS Phase 28 ready");
+    println!("Nano OS Phase 29 ready");
     println!("Type 'help' for commands. Serial console is COM1 (115200 8N1).");
     task::start()
 }
