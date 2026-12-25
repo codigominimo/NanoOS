@@ -53,6 +53,13 @@ const EXECUTABLE_ADDRESS_ID: [u64; 4] = [
     0xb264_4a48_c516_a487,
 ];
 
+const MODULE_ID: [u64; 4] = [
+    COMMON_MAGIC_0,
+    COMMON_MAGIC_1,
+    0x3e7e_2797_02be_32af,
+    0xca1c_4f3b_d128_0cee,
+];
+
 #[repr(C)]
 pub struct Request<T> {
     id: [u64; 4],
@@ -186,6 +193,25 @@ static mut MEMMAP_REQUEST: Request<MemmapResponse> = Request::new(MEMMAP_ID);
 static mut EXECUTABLE_ADDRESS_REQUEST: Request<ExecutableAddressResponse> =
     Request::new(EXECUTABLE_ADDRESS_ID);
 
+/// Leading fields of a Limine file; only these are used.
+#[repr(C)]
+struct File {
+    revision: u64,
+    address: *const u8,
+    size: u64,
+}
+
+#[repr(C)]
+pub struct ModuleResponse {
+    revision: u64,
+    module_count: u64,
+    modules: *const *const File,
+}
+
+#[used]
+#[link_section = ".limine_requests"]
+static mut MODULE_REQUEST: Request<ModuleResponse> = Request::new(MODULE_ID);
+
 #[used]
 #[link_section = ".limine_requests_end"]
 static REQUESTS_END: [u64; 2] = [0xadc0_e053_1bb1_0d03, 0x9572_709f_3176_4c62];
@@ -258,4 +284,19 @@ pub fn framebuffer() -> Option<&'static Framebuffer> {
 
 pub fn executable_address() -> Option<&'static ExecutableAddressResponse> {
     unsafe { response(ptr::addr_of!(EXECUTABLE_ADDRESS_REQUEST)) }
+}
+
+/// The first module loaded with the kernel, if any.
+pub fn first_module() -> Option<&'static [u8]> {
+    let response = unsafe { response(ptr::addr_of!(MODULE_REQUEST)) }?;
+    if response.module_count == 0 || response.modules.is_null() {
+        return None;
+    }
+    unsafe {
+        let file = (*response.modules).as_ref()?;
+        if file.address.is_null() {
+            return None;
+        }
+        Some(core::slice::from_raw_parts(file.address, file.size as usize))
+    }
 }

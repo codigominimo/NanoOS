@@ -3,8 +3,9 @@
 //! `modules` and `module` shell commands.
 //!
 //! All module code is linked into the kernel image.  Installing a module
-//! selects it in the running registry and activates it; nothing is loaded from
-//! disk yet and the selection is not persisted across reboots.
+//! selects it in the running registry and activates it; no code is loaded from
+//! disk.  On an installed disk the selection is saved and used on the next
+//! boot.
 //!
 //! The registry is only touched by the boot path, before scheduling starts,
 //! and afterwards by the shell task.
@@ -128,10 +129,17 @@ pub fn activate(command_line: &str) {
     let mut runtime = KernelRuntime;
     registry.activate(&mut runtime, |error| println!("  [WARN] {}", error));
 
-    let macros = command_line
-        .split_ascii_whitespace()
-        .find_map(|word| word.strip_prefix("nano.macros="))
-        .unwrap_or("");
+    let mut saved = [0; 512];
+    let macros = match crate::installer::load_selection(&mut saved) {
+        Some(saved) => {
+            println!("  Selection   : saved on disk");
+            saved
+        }
+        None => command_line
+            .split_ascii_whitespace()
+            .find_map(|word| word.strip_prefix("nano.macros="))
+            .unwrap_or(""),
+    };
     for name in macros.split(',').filter(|name| !name.is_empty()) {
         match registry.install(name, Origin::Profile, Some(&mut runtime)) {
             Ok(added) => println!("  Profile     : {} ({} modules)", name, added),
@@ -143,6 +151,41 @@ pub fn activate(command_line: &str) {
         registry.installed_count(),
         registry.active_count()
     );
+}
+
+/// The modules chosen by the boot profile or the user, comma separated.
+/// None if the list does not fit in uffer.
+pub fn selection(buffer: &mut [u8]) -> Option<&str> {
+    let registry = registry()?;
+    let mut length = 0;
+    for index in 0..registry.len() {
+        if registry.is_installed(index)
+            && matches!(registry.origin(index), Origin::Profile | Origin::User)
+        {
+            let name = registry.manifest(index).name.as_bytes();
+            let comma = usize::from(length > 0);
+            let slot = buffer.get_mut(length..length + comma + name.len())?;
+            slot[..comma].fill(b',');
+            slot[comma..].copy_from_slice(name);
+            length += comma + name.len();
+        }
+    }
+    core::str::from_utf8(&buffer[..length]).ok()
+}
+
+/// Keep an installed disk in step with the running selection.
+fn persist() {
+    if !crate::installer::installed() {
+        return;
+    }
+    let mut buffer = [0; 512];
+    let result = selection(&mut buffer)
+        .ok_or("selection too long")
+        .and_then(crate::installer::save_selection);
+    match result {
+        Ok(()) => println!("  Selection saved to disk"),
+        Err(error) => println!("  [WARN] selection not saved: {}", error),
+    }
 }
 
 struct KernelRuntime;
@@ -414,6 +457,9 @@ pub fn command<'a>(mut words: impl Iterator<Item = &'a str>) {
         }
     };
     let after = heap::stats().used;
+    if result.is_ok() && matches!(verb, "install" | "remove") {
+        persist();
+    }
     match result {
         Ok(()) => println!(
             "  module {} {}: ok, heap used {} -> {} B",

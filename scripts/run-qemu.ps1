@@ -38,6 +38,12 @@ param(
 
     [string]$DiskPath,
 
+    # Boot the installer medium (modern only) instead of the normal ISO.
+    [switch]$Installer,
+
+    # Boot the installed system from -DiskPath with no CD (modern UEFI).
+    [switch]$NoCdrom,
+
     [string[]]$Commands,
 
     [string]$SendKeys,
@@ -52,7 +58,15 @@ param(
 $ErrorActionPreference = "Stop"
 
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$Iso = Join-Path $Root "dist\NanoOS-$($Edition.Substring(0,1).ToUpper() + $Edition.Substring(1)).iso"
+$IsoName = $Edition.Substring(0,1).ToUpper() + $Edition.Substring(1)
+if ($Installer) {
+    if ($Edition -ne "modern") { throw "the installer is only built for the Modern edition" }
+    $IsoName = "Installer"
+}
+$Iso = Join-Path $Root "dist\NanoOS-$IsoName.iso"
+if ($NoCdrom -and (-not $DiskPath -or $Firmware -ne "uefi")) {
+    throw "-NoCdrom needs -DiskPath and -Firmware uefi"
+}
 
 if ($Firmware -eq "uefi" -and $Edition -ne "modern") {
     throw "UEFI boot is only supported by the Modern edition"
@@ -116,7 +130,10 @@ if ($SerialDir) {
 }
 Remove-Item $SerialPath -ErrorAction SilentlyContinue
 
-$arguments = @("-cdrom", $Iso, "-m", "$Memory", "-no-reboot")
+$arguments = @("-m", "$Memory", "-no-reboot")
+if (-not $NoCdrom) {
+    $arguments = @("-cdrom", $Iso) + $arguments
+}
 
 if ($Headless) {
     $listener = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, 0)
@@ -176,15 +193,15 @@ if ($Firmware -eq "uefi") {
 } elseif ($DiskPath) {
     $arguments += @("-drive", "file=$DiskPath,format=raw,if=ide,index=0,media=disk")
 }
-if ($DiskPath) {
-    # Always boot the ISO first; the raw store disk has no bootloader.
+if ($DiskPath -and -not $NoCdrom) {
+    # Boot the ISO first even if the disk carries an installed system.
     $arguments += @("-boot", "order=d")
 }
 
 Write-Host "Nano OS QEMU"
 Write-Host "  Edition  : $Edition"
 Write-Host "  Firmware : $Firmware"
-Write-Host "  ISO      : $Iso"
+Write-Host "  ISO      : $(if ($NoCdrom) { 'none (booting the disk)' } else { $Iso })"
 if ($DiskPath) {
     Write-Host "  Disk     : $DiskPath (IDE primary master, raw, ATA PIO)"
 }

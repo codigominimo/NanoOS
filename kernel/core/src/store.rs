@@ -15,6 +15,8 @@
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use nano_module::layout;
+
 use crate::ata::{self, SECTOR_SIZE};
 use crate::crc32::crc32;
 use crate::{heap, println, tmpfs};
@@ -178,6 +180,14 @@ static VERIFIES: AtomicU32 = AtomicU32::new(0);
 static DELETES: AtomicU32 = AtomicU32::new(0);
 static CORRUPT: AtomicU32 = AtomicU32::new(0);
 static IO_ERRORS: AtomicU32 = AtomicU32::new(0);
+/// First disk sector of the store: 0 on a raw disk, the data partition on an
+/// installed one.
+static BASE: AtomicU32 = AtomicU32::new(0);
+
+/// Disk LBA of a store-relative sector, for raw access by the self-test.
+pub fn absolute(sector: u32) -> u32 {
+    BASE.load(Ordering::Relaxed) + sector
+}
 static RECOVERIES: AtomicU32 = AtomicU32::new(0);
 
 fn lock() {
@@ -360,7 +370,7 @@ fn serialize_superblock(superblock: &Superblock) -> [u8; SECTOR_SIZE] {
 }
 
 fn read_sector(lba: u32, out: &mut [u8; SECTOR_SIZE]) -> bool {
-    if ata::read_sector(lba, out) {
+    if ata::read_sector(absolute(lba), out) {
         true
     } else {
         IO_ERRORS.fetch_add(1, Ordering::Relaxed);
@@ -369,7 +379,7 @@ fn read_sector(lba: u32, out: &mut [u8; SECTOR_SIZE]) -> bool {
 }
 
 fn write_sector(lba: u32, data: &[u8; SECTOR_SIZE]) -> bool {
-    if ata::write_sector(lba, data) {
+    if ata::write_sector(absolute(lba), data) {
         true
     } else {
         IO_ERRORS.fetch_add(1, Ordering::Relaxed);
@@ -393,6 +403,16 @@ fn persist_superblock(superblock: &Superblock) -> bool {
 
 fn usable_disk_sectors() -> Option<u32> {
     let info = if disk_present() { ata::info()? } else { return None };
+    let mut first = [0u8; SECTOR_SIZE];
+    if !ata::read_sector(0, &mut first) {
+        return None;
+    }
+    if layout::is_installed(&first) {
+        BASE.store(layout::DATA_START, Ordering::Relaxed);
+        let fits = info.sectors >= u64::from(layout::MIN_DISK_SECTORS);
+        return fits.then_some(layout::CONFIG_OFFSET);
+    }
+    BASE.store(0, Ordering::Relaxed);
     if info.sectors < REQUIRED_SECTORS as u64 {
         return None;
     }
@@ -858,7 +878,7 @@ pub fn slot_data_sector(name: &str) -> Option<u32> {
     let superblock = unsafe { (*state).superblock };
     let result = find_slot(&superblock, name).and_then(|slot| slot_base(&superblock, slot));
     unlock();
-    result
+    result.map(absolute)
 }
 
 /// Number of valid snapshots currently recorded in the superblock.
