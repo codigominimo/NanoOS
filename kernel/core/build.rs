@@ -35,6 +35,19 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PROFILE");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
 
+    // The public key modules must be signed with.  Without one (plain
+    // `cargo check`) the all-zero key is embedded, which accepts no module.
+    println!("cargo:rerun-if-env-changed=NANO_MODULE_KEY");
+    let key = match env::var("NANO_MODULE_KEY") {
+        Ok(path) => {
+            println!("cargo:rerun-if-changed={path}");
+            fs::read(&path).expect("could not read NANO_MODULE_KEY")
+        }
+        Err(_) => vec![0; 32],
+    };
+    assert_eq!(key.len(), 32, "NANO_MODULE_KEY must hold 32 bytes");
+    fs::write(out_dir.join("module-key.pub"), key).expect("could not write the module key");
+
     for (binary, embedded) in [
         ("nano-user", "nano-user.elf"),
         ("nano-helper", "nano-helper.elf"),

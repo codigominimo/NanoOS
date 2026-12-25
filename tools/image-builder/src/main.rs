@@ -157,9 +157,22 @@ fn main() {
     }
 }
 
-fn pack_module(input: &str, output: &str) -> Result<(), String> {
+/// A signing seed is 32 secret bytes; it is never printed.
+fn read_seed(path: &str) -> Result<[u8; 32], String> {
+    fs::read(path)
+        .map_err(|error| format!("cannot read '{}': {}", path, error))?
+        .try_into()
+        .map_err(|_| format!("'{}' is not a 32-byte signing seed", path))
+}
+
+fn write_public_key(seed: &str, output: &str) -> Result<(), String> {
+    let key = nano_module::ed25519::public_key(&read_seed(seed)?);
+    fs::write(output, key).map_err(|error| format!("cannot write '{}': {}", output, error))
+}
+
+fn pack_module(input: &str, output: &str, seed: &str) -> Result<(), String> {
     let elf = fs::read(input).map_err(|error| format!("cannot read '{}': {}", input, error))?;
-    let module = pack::pack(&elf)?;
+    let module = pack::pack(&elf, &read_seed(seed)?)?;
     fs::write(output, &module)
         .map_err(|error| format!("cannot write '{}': {}", output, error))?;
     println!("Module        : {} ({} bytes)", output, module.len());
@@ -168,10 +181,11 @@ fn pack_module(input: &str, output: &str) -> Result<(), String> {
 
 fn run() -> Result<(), String> {
     let words: Vec<String> = std::env::args().skip(1).collect();
-    if let [command, input, output] = words.as_slice() {
-        if command == "pack-module" {
-            return pack_module(input, output);
-        }
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["pack-module", input, output, seed] => return pack_module(input, output, seed),
+        ["public-key", seed, output] => return write_public_key(seed, output),
+        _ => {}
     }
     let args = parse_args()?;
 
