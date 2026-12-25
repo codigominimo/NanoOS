@@ -9,7 +9,12 @@ pub const SECTOR: usize = 512;
 pub const ESP_START: u32 = 2048;
 pub const ESP_SECTORS: u32 = 16 * 1024;
 pub const DATA_START: u32 = ESP_START + ESP_SECTORS;
-pub const DATA_SECTORS: u32 = 2600;
+pub const DATA_SECTORS: u32 = MODULE_OFFSET + MODULE_SECTORS;
+/// Data partition size written by the first installer, without a module area.
+const OLD_DATA_SECTORS: u32 = 2600;
+/// Where the loadable module is kept, relative to the data partition.
+pub const MODULE_OFFSET: u32 = 2600;
+pub const MODULE_SECTORS: u32 = 512;
 /// Smallest disk the installer accepts.
 pub const MIN_DISK_SECTORS: u32 = DATA_START + DATA_SECTORS;
 /// Sector of the saved selection, relative to the data partition.  It follows
@@ -35,18 +40,24 @@ fn entry(out: &mut [u8], kind: u8, start: u32, sectors: u32) {
 
 /// The partition table of an installed disk.
 pub fn mbr() -> [u8; SECTOR] {
+    table(DATA_SECTORS)
+}
+
+fn table(data_sectors: u32) -> [u8; SECTOR] {
     let mut sector = [0; SECTOR];
     entry(&mut sector[TABLE..TABLE + 16], ESP_TYPE, ESP_START, ESP_SECTORS);
-    entry(&mut sector[TABLE + 16..TABLE + 32], DATA_TYPE, DATA_START, DATA_SECTORS);
+    entry(&mut sector[TABLE + 16..TABLE + 32], DATA_TYPE, DATA_START, data_sectors);
     sector[510] = 0x55;
     sector[511] = 0xAA;
     sector
 }
 
-/// Whether `sector` is exactly the partition table written by [`mbr`].  Other
-/// disks are never treated as installed.
+/// Whether `sector` is a partition table written by an installer.  Other disks
+/// are never treated as installed.
 pub fn is_installed(sector: &[u8; SECTOR]) -> bool {
-    sector[TABLE..] == mbr()[TABLE..]
+    [DATA_SECTORS, OLD_DATA_SECTORS]
+        .iter()
+        .any(|&sectors| sector[TABLE..] == table(sectors)[TABLE..])
 }
 
 fn checksum(bytes: &[u8]) -> u32 {
@@ -89,6 +100,7 @@ mod tests {
     #[test]
     fn only_the_exact_partition_table_counts_as_installed() {
         assert!(is_installed(&mbr()));
+        assert!(is_installed(&table(OLD_DATA_SECTORS)));
         assert!(!is_installed(&[0; SECTOR]));
         let mut other = mbr();
         other[TABLE + 4] = 0x83;

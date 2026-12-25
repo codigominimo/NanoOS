@@ -7,6 +7,7 @@
 
 mod fat16;
 mod iso9660;
+mod pack;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -156,7 +157,22 @@ fn main() {
     }
 }
 
+fn pack_module(input: &str, output: &str) -> Result<(), String> {
+    let elf = fs::read(input).map_err(|error| format!("cannot read '{}': {}", input, error))?;
+    let module = pack::pack(&elf)?;
+    fs::write(output, &module)
+        .map_err(|error| format!("cannot write '{}': {}", output, error))?;
+    println!("Module        : {} ({} bytes)", output, module.len());
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    if let [command, input, output] = words.as_slice() {
+        if command == "pack-module" {
+            return pack_module(input, output);
+        }
+    }
     let args = parse_args()?;
 
     let root_files = read_flat_root(&args.root)?;

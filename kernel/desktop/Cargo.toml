@@ -1,0 +1,7 @@
+[package]
+name = "nano-desktop"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nano-module = { path = "../module" }

@@ -4,7 +4,12 @@ Nano OS is a bare-metal operating system written in Rust. It does not use
 Linux, libc, an interpreter, or a hosted runtime: each kernel is a `no_std`
 ELF image booted directly by firmware through a small bootloader.
 
-**Current milestone: Phase 26 - disk installer (`NanoOS-Installer.iso`,
+**Current milestone: Phase 27 - the desktop is a loadable module
+(`DESKTOP.NKO`) behind a versioned ABI, read from the boot medium or the
+installed disk; x86-64 only, checksummed but not yet signed.** See
+[docs/phase27-report.md](docs/phase27-report.md).
+
+**Phase 26 - disk installer (`NanoOS-Installer.iso`,
 `install disk erase`), UEFI boot from the installed disk and a persisted module
 selection, tested in QEMU.** See [docs/phase26-report.md](docs/phase26-report.md).
 
@@ -754,7 +759,9 @@ kernel/core/                nano-core
   src/console.rs            COM1 RX/TX rings, IRQ4 console and shell line editor
   src/input.rs              Merged serial/keyboard input stream and wait queue
   src/sync.rs               Interrupt-safe SpinLock, FIFO WaitQueue with timeouts and SleepMutex with lock_timeout
-  src/framebuffer.rs        Window manager, row-damage compositor, pointer/focus, key editor and self-test
+  src/framebuffer.rs        Drawing primitives and text console
+  src/desktop.rs            Loader and host of the desktop module
+kernel/desktop/             nano-desktop: window manager, pointer and key editor, built as a loadable module
   src/font8x16.rs           Generated 8x16 bitmap font (ASCII 32-126)
   src/keyboard.rs           PS/2 8042 driver, scancode/typed-event decoder and queues
   src/mouse.rs              PS/2 auxiliary mouse driver, packet decoder and queue

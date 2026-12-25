@@ -9,6 +9,8 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+pub mod abi;
+pub mod image;
 pub mod layout;
 pub mod manifest;
 pub mod pci;

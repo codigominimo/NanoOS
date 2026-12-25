@@ -104,9 +104,9 @@ pub fn notify() {
 /// Called once per timer tick.  Drains the keyboard controller and wakes the
 /// shell if that produced a byte, which covers a missed IRQ edge.
 ///
-/// Without a framebuffer consumer (Legacy always, Modern serial-only) the
+/// Without the desktop module (Legacy always, Modern when not loaded) the
 /// typed event queues are drained here so device interrupts cannot overflow
-/// them; Modern's GUI task calls `framebuffer::poll_input` instead.
+/// them; Modern's GUI task calls `desktop::poll_input` instead.
 pub fn poll_devices() {
     let before = has_input();
     keyboard::poll();
@@ -117,7 +117,7 @@ pub fn poll_devices() {
     #[cfg(target_arch = "x86")]
     drain_typed_events();
     #[cfg(target_arch = "x86_64")]
-    if !crate::framebuffer::is_enabled() {
+    if !crate::desktop::loaded() {
         drain_typed_events();
     }
 }

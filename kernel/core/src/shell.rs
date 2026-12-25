@@ -64,7 +64,7 @@ pub fn run(hooks: &Hooks) -> ! {
             "mouse" => {
                 crate::mouse::print_status();
                 #[cfg(target_arch = "x86_64")]
-                crate::framebuffer::print_pointer_status();
+                crate::desktop::print_pointer_status();
                 #[cfg(target_arch = "x86")]
                 println!("  GUI pointer : not available on the Legacy edition (VGA text)");
             }
@@ -254,8 +254,8 @@ pub fn run(hooks: &Hooks) -> ! {
             "gui" => {
                 #[cfg(target_arch = "x86_64")]
                 {
-                    crate::framebuffer::refresh();
-                    crate::framebuffer::print_status();
+                    crate::desktop::refresh();
+                    crate::desktop::print_status();
                 }
                 #[cfg(not(target_arch = "x86_64"))]
                 {
@@ -311,9 +311,9 @@ pub fn run(hooks: &Hooks) -> ! {
             }
             "selftest" => {
                 if (hooks.selftest)() {
-                    println!("PHASE26 SELFTEST PASS");
+                    println!("PHASE27 SELFTEST PASS");
                 } else {
-                    println!("PHASE26 SELFTEST FAIL");
+                    println!("PHASE27 SELFTEST FAIL");
                 }
             }
             "exit" | "quit" | "halt" => {

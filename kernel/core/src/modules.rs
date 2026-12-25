@@ -232,7 +232,7 @@ mod desktop {
 
     use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    use crate::{framebuffer, task};
+    use crate::task;
 
     static RUN: AtomicBool = AtomicBool::new(false);
     static SLOT: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -243,17 +243,21 @@ mod desktop {
         let mut ticks = 0u32;
         while RUN.load(Ordering::Acquire) {
             task::sleep_ticks(1);
-            framebuffer::poll_input();
+            crate::desktop::poll_input();
             ticks = ticks.wrapping_add(1);
             if ticks % 10 == 0 {
-                framebuffer::refresh();
+                crate::desktop::refresh();
             }
         }
     }
 
     pub fn start() -> Result<(), &'static str> {
+        crate::desktop::load()?;
         RUN.store(true, Ordering::Release);
-        let slot = task::spawn("gui", entry).ok_or("no free task slot or stack memory")?;
+        let Some(slot) = task::spawn("gui", entry) else {
+            crate::desktop::unload();
+            return Err("no free task slot or stack memory");
+        };
         SLOT.store(slot, Ordering::Release);
         Ok(())
     }
@@ -265,6 +269,7 @@ mod desktop {
             return Err("the window task did not exit");
         }
         SLOT.store(usize::MAX, Ordering::Release);
+        crate::desktop::unload();
         Ok(())
     }
 }

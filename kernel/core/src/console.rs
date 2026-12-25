@@ -425,7 +425,7 @@ pub fn print_display_status() {
     #[cfg(target_arch = "x86")]
     vga::print_status();
     #[cfg(target_arch = "x86_64")]
-    crate::framebuffer::print_status();
+    crate::desktop::print_status();
 }
 
 /// Display self-test used by the Phase 4 `selftest` command.
@@ -436,7 +436,7 @@ pub fn run_display_selftest() -> bool {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        crate::framebuffer::run_selftest()
+        crate::desktop::run_selftest()
     }
 }
 

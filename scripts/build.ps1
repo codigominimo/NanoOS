@@ -52,6 +52,9 @@ try {
     Invoke-Cargo (@("build", "-p", "nano-user", "--target", "i686-unknown-none") + $buildArgs)
     $env:RUSTFLAGS = "-C linker=rust-lld -C link-arg=-nostdlib -C link-arg=-Tkernel/user/linker-x86_64.ld -C link-arg=-zmax-page-size=0x1000 -C relocation-model=static -C code-model=small -C target-cpu=x86-64"
     Invoke-Cargo (@("build", "-p", "nano-user", "--target", "x86_64-unknown-none") + $buildArgs)
+    # The loadable desktop module: position independent, packed later.
+    $env:RUSTFLAGS = "-C linker=rust-lld -C link-arg=-nostdlib -C link-arg=-Tkernel/desktop/linker.ld -C link-arg=-pie -C link-arg=--no-dynamic-linker -C link-arg=-zmax-page-size=0x1000 -C link-arg=-znorelro -C relocation-model=pic -C code-model=small"
+    Invoke-Cargo (@("build", "-p", "nano-desktop", "--target", "x86_64-unknown-none") + $buildArgs)
     Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
 
     Invoke-Cargo (@("build", "-p", "nano-kernel-legacy", "--target", "i686-unknown-none") + $buildArgs)
@@ -86,6 +89,12 @@ try {
         $legacyIsoRoot, $modernIsoRoot, $distRoot, `
         (Join-Path $modernEfiRoot "EFI\BOOT") | Out-Null
 
+    $desktopModule = Join-Path $buildRoot "modern\DESKTOP.NKO"
+    & $imageBuilder pack-module (Join-Path $Root "target\x86_64-unknown-none\$targetProfileDir\nano-desktop") $desktopModule
+    if ($LASTEXITCODE -ne 0) { throw "module packing failed" }
+    Copy-Item $desktopModule (Join-Path $modernIsoRoot "DESKTOP.NKO")
+    Copy-Item $desktopModule (Join-Path $modernEfiRoot "DESKTOP.NKO")
+
     # Legacy: Multiboot2 kernel + config at the ISO root.  Limine's BIOS CD
     # stage 3 (limine-bios.sys) must be present in the root of the volume.
     Copy-Item (Join-Path $Root "boot\legacy\limine.conf") (Join-Path $legacyIsoRoot "LIMINE.CONF")
@@ -109,8 +118,19 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "legacy image builder failed" }
 
     $espImage = Join-Path $buildRoot "modern\NANOESP.IMG"
-    & $imageBuilder --output $modernIso --root $modernIsoRoot --efi-root $modernEfiRoot --efi-image-out $espImage --bios-boot $biosBoot --volume-id NANO_OS_MODERN
+    & $imageBuilder --output $modernIso --root $modernIsoRoot --efi-root $modernEfiRoot --bios-boot $biosBoot --volume-id NANO_OS_MODERN
     if ($LASTEXITCODE -ne 0) { throw "modern image builder failed" }
+
+    # The system partition an installation writes: no module, the installed
+    # kernel reads it from the data partition only when it is selected.
+    $installedRoot = Join-Path $buildRoot "installed\efi"
+    Remove-Item -Recurse -Force $installedRoot -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path (Split-Path $installedRoot) | Out-Null
+    Copy-Item -Recurse $modernEfiRoot $installedRoot
+    Remove-Item (Join-Path $installedRoot "DESKTOP.NKO")
+    Copy-Item (Join-Path $Root "boot\installed\limine.conf") (Join-Path $installedRoot "LIMINE.CONF")
+    & $imageBuilder --output (Join-Path $buildRoot "installed\esp.iso") --root $legacyIsoRoot --efi-root $installedRoot --efi-image-out $espImage --bios-boot $biosBoot
+    if ($LASTEXITCODE -ne 0) { throw "system partition image failed" }
 
     # Installer: the modern system plus the system partition as a boot module.
     $installerIsoRoot = Join-Path $buildRoot "installer\iso"
