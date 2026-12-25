@@ -59,6 +59,22 @@ static mut STATE: State = State {
 
 static LOCK: AtomicBool = AtomicBool::new(false);
 
+/// Set by the `drv.ata-pio` module.  While clear the ports are never touched.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Start or stop the driver.  Stopping forgets the detected disk, so the next
+/// start probes again.
+pub fn set_enabled(enabled: bool) {
+    lock();
+    ENABLED.store(enabled, Ordering::Release);
+    unsafe {
+        let state = core::ptr::addr_of_mut!(STATE);
+        (*state).initialized = false;
+        (*state).present = false;
+    }
+    unlock();
+}
+
 fn lock() {
     while LOCK
         .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -172,6 +188,9 @@ unsafe fn identify() -> Option<DiskInfo> {
 }
 
 fn ensure_initialized() {
+    if !ENABLED.load(Ordering::Acquire) {
+        return;
+    }
     let already = unsafe {
         let state = core::ptr::addr_of!(STATE);
         (*state).initialized

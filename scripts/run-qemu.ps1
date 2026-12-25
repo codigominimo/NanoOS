@@ -220,6 +220,7 @@ $startInfo.UseShellExecute = $false
 $startInfo.CreateNoWindow = $true
 $process = New-Object System.Diagnostics.Process
 $process.StartInfo = $startInfo
+$bootClock = [System.Diagnostics.Stopwatch]::StartNew()
 [void]$process.Start()
 
 $client = $null
@@ -279,6 +280,9 @@ $ok = $true
 if (-not (Wait-Marker -From 0 -Marker "nano> " -Seconds $TimeoutSeconds)) {
     Write-Host "FAIL: shell prompt did not appear" -ForegroundColor Red
     $ok = $false
+} else {
+    # QEMU launch to shell prompt: firmware, bootloader and kernel together.
+    Write-Host "  Prompt   : $($bootClock.ElapsedMilliseconds) ms after QEMU start"
 }
 
 # Type on the emulated PS/2 keyboard through QEMU's monitor.  This is a real

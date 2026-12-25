@@ -91,7 +91,7 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
     boot::print_banner("Legacy", "i686 (32-bit)");
     boot::print_key_value("Arch", "i686 / x86 (32-bit)");
     boot::print_key_value("Boot", "Multiboot2");
-    boot::print_key_value("Kernel", "Nano Core 0.24.0");
+    boot::print_key_value("Kernel", "Nano Core 0.25.0");
 
     if magic != MULTIBOOT2_BOOTLOADER_MAGIC {
         println!(
@@ -150,8 +150,8 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
     }
     heap::print_stats();
 
-    boot::print_section("Persistent snapshot store");
-    nano_core::store::print_status();
+    boot::print_section("Hardware detection");
+    nano_core::modules::detect(false);
 
     boot::print_section("Input and display");
     keyboard::init();
@@ -196,8 +196,16 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
         nano_core::halt();
     }
 
+
+    boot::print_section("Modules");
+    let command_line = unsafe { command_line(info_ptr) };
+    nano_core::modules::activate(command_line);
+    if nano_core::modules::active("core.store") {
+        nano_core::store::print_status();
+    }
+
     println!();
-    println!("Nano OS Phase 24 ready");
+    println!("Nano OS Phase 25 ready");
     println!("Type 'help' for commands. Serial console is COM1 (115200 8N1).");
     task::start()
 }
@@ -306,6 +314,17 @@ unsafe fn for_each_tag(info: *const u8, mut f: impl FnMut(u32, *const u8, u32)) 
         f(kind, tag, size as u32);
         offset += (size + 7) & !7;
     }
+}
+
+/// The Multiboot2 command line (tag 1), or an empty string.
+unsafe fn command_line(info: *const u8) -> &'static str {
+    let mut line = "";
+    for_each_tag(info, |kind, tag, size| {
+        if kind == 1 {
+            line = read_str(tag.add(8), size as usize - 8);
+        }
+    });
+    line
 }
 
 unsafe fn report_bootloader(info: *const u8) {

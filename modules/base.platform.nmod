@@ -1,0 +1,11 @@
+nmod 1
+name base.platform
+version 0.1.0
+kind base
+arch i686 x86_64
+activation boot
+unload never
+provides pci@1
+match platform pc
+match pci class=06
+summary Interrupts, timer, memory and PCI bridges

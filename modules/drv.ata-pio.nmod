@@ -1,0 +1,12 @@
+nmod 1
+name drv.ata-pio
+version 0.1.0
+kind driver
+arch i686 x86_64
+activation demand
+unload safe
+provides block@1
+requires base.platform>=0.1.0
+match pci class=0101
+memory 1
+summary Polled ATA PIO, primary master

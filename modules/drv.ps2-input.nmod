@@ -1,0 +1,10 @@
+nmod 1
+name drv.ps2-input
+version 0.1.0
+kind driver
+arch i686 x86_64
+activation boot
+unload never
+provides input@1
+match platform i8042
+summary PS/2 keyboard and mouse

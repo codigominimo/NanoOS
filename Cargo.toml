@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "kernel/core",
     "kernel/legacy",
+    "kernel/module",
     "kernel/modern",
     "kernel/user",
     "tools/image-builder",
@@ -10,7 +11,7 @@ members = [
 default-members = ["tools/image-builder"]
 
 [workspace.package]
-version = "0.24.0"
+version = "0.25.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 

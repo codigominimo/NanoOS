@@ -456,7 +456,7 @@ fn check_startup(startup: &Startup) {
         "startup OS",
     );
     expect(
-        startup.env_get(b"VERSION") == Some(&b"0.24.0"[..]),
+        startup.env_get(b"VERSION") == Some(&b"0.25.0"[..]),
         "startup VERSION",
     );
     expect(
@@ -482,7 +482,7 @@ fn check_initrd() {
     expect(close(fd) == 0, "close /etc/motd");
     let length = count as usize;
     expect(
-        buffer[..length].starts_with(b"Nano OS 0.24.0 initrd"),
+        buffer[..length].starts_with(b"Nano OS 0.25.0 initrd"),
         "unexpected /etc/motd contents",
     );
 
@@ -3432,7 +3432,7 @@ pub extern "C" fn user_main(start: *const usize) -> ! {
             "process mode argv[2]",
         );
         write_str("  [cat] startup: argc=3 argv=[/bin/nano-cat, procs, alpha]\r\n");
-        write_str("  [cat] env: OS=Nano OS VERSION=0.24.0 PATH=/bin ARCH=");
+        write_str("  [cat] env: OS=Nano OS VERSION=0.25.0 PATH=/bin ARCH=");
         write_bytes(expected_arch());
         write_str("\r\n");
         check_allocator();

@@ -1,0 +1,11 @@
+nmod 1
+name core.store
+version 0.1.0
+kind core
+arch i686 x86_64
+activation boot
+unload safe
+provides snapshot@1
+requires cap:block@1
+memory 1
+summary Named persistent tmpfs snapshots

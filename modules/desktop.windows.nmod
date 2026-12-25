@@ -1,0 +1,12 @@
+nmod 1
+name desktop.windows
+version 0.1.0
+kind service
+arch x86_64
+activation demand
+unload safe
+provides windows@1
+requires cap:input@1
+match platform bootfb
+memory 16
+summary Window and pointer task on the framebuffer

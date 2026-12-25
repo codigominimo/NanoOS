@@ -1,4 +1,4 @@
-# Phase 24 acceptance test.
+# Phase 25 acceptance test (all Phase 24 cases plus module management).
 #
 # Builds both kernels, the three embedded ring-3 user programs (nano-user,
 # nano-helper and nano-cat) and both ISOs, boots each target/firmware
@@ -26,7 +26,7 @@ $script:failures = 0
 function New-TestDisk {
     param([string]$Tag)
 
-    $path = Join-Path $env:TEMP ("nano-os-phase24-{0}-{1}.img" -f $Tag, [guid]::NewGuid().ToString('N').Substring(0, 6))
+    $path = Join-Path $env:TEMP ("nano-os-phase25-{0}-{1}.img" -f $Tag, [guid]::NewGuid().ToString('N').Substring(0, 6))
     $stream = [System.IO.File]::Create($path)
     try {
         $stream.SetLength(2 * 1024 * 1024)
@@ -118,7 +118,7 @@ function Invoke-Case {
     Write-Host ""
     Write-Host "=== $Name ==="
 
-    $serial = Join-Path $env:TEMP "nano-os-phase24-$Edition-$Firmware-$([guid]::NewGuid().ToString('N').Substring(0,6)).txt"
+    $serial = Join-Path $env:TEMP "nano-os-phase25-$Edition-$Firmware-$([guid]::NewGuid().ToString('N').Substring(0,6)).txt"
     Remove-Item $serial -ErrorAction SilentlyContinue
 
     if (-not $Commands -or $Commands.Count -eq 0) {
@@ -190,11 +190,19 @@ try {
         }
     }
 
+    Write-Host ""
+    Write-Host "=== Host unit tests (nano-module, nano-image-builder) ==="
+    & cmd /c "cargo test -p nano-module -p nano-image-builder --release 2>&1" | Out-Host
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "FAIL: host unit tests" -ForegroundColor Red
+        $script:failures++
+    }
+
     $commands = @("selftest", "ramfs", "tmpfs", "store", "store list", "mounts", "snapshot", "display", "keyboard", "input", "mouse", "clock", "user", "uptime", "tasks", "yield", "sleep", "exit")
 
     $common = @(
-        "Nano OS 0.24.0",
-        "Phase 24 - pipe2, resizable pipe rings, pooled epoll interests and pselect/ppoll/epoll_pwait",
+        "Nano OS 0.25.0",
+        "Phase 25 - hardware detection, module manifests, dependency resolution and the desktop macromodule",
         "GDT / TSS",
         "IDT",
         "PIC",
@@ -257,7 +265,7 @@ try {
         "addr 0x20200000",
         "user access, address ok",
         "11/27] serial console",
-        "PHASE24 SELFTEST PASS",
+        "PHASE25 SELFTEST PASS",
         "[cat] fds: shared descriptions, dup/dup2/fcntl, spawn inheritance, cloexec, 8-fd limit ok",
         "21/27] shared descriptors  : PASS (ring-3 probe exit 9, fds 3..10, 5 dup, 2 dup2, 16 fcntl, 3 inherited, 1 close-on-spawn skipped, descriptors 0/0 active, peak 8 of 64, tmpfs empty, reaped)",
         "[cat] startup: argc=2 argv=[/bin/nano-cat, forkexec]",
@@ -305,19 +313,19 @@ try {
         "Total: 3 mount(s), 8 slot(s); new nodes inherit owner/mode from the matching policy",
         "Total: 5 files, 3 executables",
         "/bin/nano-cat",
-        "user] /etc/motd: Nano OS 0.24.0 initrd",
+        "user] /etc/motd: Nano OS 0.25.0 initrd",
         "user] heap: grew 3 pages at",
         "user] spawn_path /bin/nano-helper: status=3 reaped",
-        "[cat] /etc/motd: Nano OS 0.24.0 initrd",
+        "[cat] /etc/motd: Nano OS 0.25.0 initrd",
         "[cat] tmpfs: dirs, rename, atomic replace, open-unlinked fds, 64 KiB growth ok",
         "[cat] policy: metadata, mounts, permissions, 64/256 limits, snapshot ok",
         "[cat] store: ATA PIO, CRC32 + structure, 2 named snapshots saved/verified/loaded, missing rejected, deletes ok, format denied",
         "[cat] heap: grew 3 pages at 0x20100000",
         "[cat] allocator: first-fit, coalesce, realloc, 64-block stress ok",
         "[cat] startup: argc=3 argv=[/bin/nano-cat, procs, alpha]",
-        "[cat] env: OS=Nano OS VERSION=0.24.0 PATH=/bin ARCH=",
+        "[cat] env: OS=Nano OS VERSION=0.25.0 PATH=/bin ARCH=",
         "[helper] argv: argc=4 /bin/nano-helper run one two",
-        "[helper] env: OS=Nano OS VERSION=0.24.0 PATH=/bin ARCH=",
+        "[helper] env: OS=Nano OS VERSION=0.25.0 PATH=/bin ARCH=",
         "[cat] spawnv: /bin/nano-helper argc=4 status=3 reaped",
         "17/27] initrd ramfs",
         "named spawn exit 5",
@@ -423,7 +431,7 @@ try {
 
     Invoke-Case -Name "Legacy / BIOS + selftest without ATA disk (safe no-disk path)" -Edition "legacy" -Firmware "bios" `
         -Commands @("selftest", "tmpfs", "store", "user", "exit") -Expected @(
-            "Nano OS 0.24.0",
+            "Nano OS 0.25.0",
             "Disk        : none detected on the primary IDE channel",
             "Store       : unavailable; tmpfs snapshots remain in-memory only",
             "[cat] store: no ATA disk, save/load/verify/delete rejected, format denied",
@@ -438,14 +446,14 @@ try {
             "[cat] select: bitmaps, masking, timeouts, blocking fork wakeups, EOF/ERR and epoll ET/ONESHOT modes ok",
             "[26/27] select & epoll modes : PASS",
             "[27/27] pipes, pselect aliases: PASS",
-            "PHASE24 SELFTEST PASS",
+            "PHASE25 SELFTEST PASS",
             "Snapshot    : none (0 bytes), 3 saved, 6 restored, 3 discarded",
             "User store  : no ATA disk (0), 0/8 slots, 2 save, 1 load, 1 verify, 1 delete, 1 status, 1 format denied (syscalls 34-39)"
         )
 
     Invoke-Case -Name "Legacy / BIOS + PS/2 keyboard (IRQ1 via PIC, no disk)" -Edition "legacy" -Firmware "bios" `
         -SendKeys "help`r" -Commands @("exit") -Expected @(
-            "Nano OS 0.24.0",
+            "Nano OS 0.25.0",
             "Disk        : none detected on the primary IDE channel",
             "Store       : unavailable; tmpfs snapshots remain in-memory only",
             "nano> help",
@@ -463,7 +471,7 @@ try {
 
     Invoke-Case -Name "Modern / BIOS + PS/2 keyboard (IRQ1 via IOAPIC, typed events)" -Edition "modern" -Firmware "bios" `
         -SendKeys "help`r" -Commands @("mouse", "exit") -Expected @(
-            "Nano OS 0.24.0",
+            "Nano OS 0.25.0",
             "Disk        : none detected on the primary IDE channel",
             "nano> help",
             "Commands:",
@@ -476,7 +484,7 @@ try {
 
     Invoke-Case -Name "Modern / BIOS + PS/2 mouse (IRQ12 via IOAPIC, pointer + click)" -Edition "modern" -Firmware "bios" `
         -MouseTest -Commands @("mouse", "exit") -Expected @(
-            "Nano OS 0.24.0",
+            "Nano OS 0.25.0",
             "Mouse       : present, streaming",
             "Routing     : PS/2 mouse IRQ12 -> vector 0x2C via IOAPIC",
             "Pointer     : dx 50 dy -20",
@@ -486,14 +494,58 @@ try {
             "GUI clicks  : 1 total (console 1, system 0, tasks 0)"
         )
 
+    # Module management: detection, the desktop macromodule, shared and pinned
+    # components, refused unsafe operations and a regression run afterwards.
+    $disk = New-TestDisk "modules"
+    Invoke-Case -Name "Modern / BIOS + modules (detect, remove/install desktop, refusals)" -Edition "modern" -Firmware "bios" `
+        -DiskPath $disk -Commands @("hw", "modules", "module remove desktop", "modules", "module install desktop", "module stop drv.ata-pio", "module remove drv.ata-pio", "module remove core.store", "store", "module install core.store", "module stop drv.ps2-input", "store format", "selftest", "exit") -Expected @(
+            "PCI         : 6 functions",
+            "Modules     : 5 of 7 selected for this machine",
+            "Profile     : desktop (2 modules)",
+            "Modules     : 7 installed, 7 active",
+            "00:01.1 8086:7010 0101 IDE controller         drv.ata-pio",
+            "00:03.0 8086:100e 0200 network controller     unsupported",
+            "desktop.windows  0.1.0   service active     dependency",
+            "module remove desktop: ok",
+            "desktop.windows  0.1.0   service available  -",
+            "Total: 7 in catalog, 5 installed, 5 active",
+            "module install desktop: ok",
+            "module stop drv.ata-pio: refused: 'drv.ata-pio' is in use by 'core.store'",
+            "module remove drv.ata-pio: refused: 'drv.ata-pio' is pinned by hardware selection",
+            "module remove core.store: ok",
+            "Store       : module core.store is not active",
+            "module install core.store: ok",
+            "module stop drv.ps2-input: refused: 'drv.ps2-input' is in use by 'desktop.windows'",
+            "Store formatted: 8 slots x 320 sectors",
+            "PHASE25 SELFTEST PASS"
+        )
+    Remove-Item $disk -ErrorAction SilentlyContinue
+
+    Invoke-Case -Name "Legacy / BIOS + modules (desktop refused on i686)" -Edition "legacy" -Firmware "bios" `
+        -Commands @("modules", "module install desktop", "module info core.store", "exit") -Expected @(
+            "Total: 7 in catalog, 5 installed, 5 active",
+            "module install desktop: refused: 'desktop' does not support this architecture",
+            "Requires    : cap:block@1"
+        )
+
+    Invoke-Case -Name "Modern / UEFI without IDE (storage not installed, AHCI reported)" -Edition "modern" -Firmware "uefi" `
+        -Commands @("hw", "modules", "module install core.store", "store", "exit") -Expected @(
+            "SATA/AHCI controller   unsupported",
+            "Recovery    : a storage controller has no driver",
+            "drv.ata-pio      0.1.0   driver  available  -",
+            "core.store       0.1.0   core    available  -",
+            "module install core.store: refused: 'core.store' needs block@1, which nothing provides",
+            "Store       : module core.store is not active"
+        )
+
     # Reboot persistence: format, save, verify and list on boot 1; on boot 2
     # the same disk is attached, keep1 is verified, loaded over the empty live
     # tmpfs, its restored file read back, then the snapshot is deleted.
     $disk = New-TestDisk "persist"
     Invoke-Case -Name "Legacy / BIOS + persistent snapshot store (boot 1: format/save/verify)" -Edition "legacy" -Firmware "bios" `
         -DiskPath $disk -Commands @("store format", "tmpfs write /persist phase24", "store save keep1", "store verify keep1", "store list", "exit") -Expected @(
-            "Nano OS 0.24.0",
-            "Phase 24 - pipe2, resizable pipe rings, pooled epoll interests and pselect/ppoll/epoll_pwait",
+            "Nano OS 0.25.0",
+            "Phase 25 - hardware detection, module manifests, dependency resolution and the desktop macromodule",
             "Store       : unformatted (run 'store format' to create the superblock)",
             "Store formatted: 8 slots x 320 sectors, primary and backup superblocks written",
             "tmpfs file written: /persist (7 bytes)",
@@ -505,7 +557,7 @@ try {
         )
     Invoke-Case -Name "Legacy / BIOS + persistent snapshot store (boot 2: same disk, reload/delete)" -Edition "legacy" -Firmware "bios" `
         -DiskPath $disk -Commands @("store list", "tmpfs", "store verify keep1", "store load keep1", "tmpfs", "tmpfs read /persist", "store delete keep1", "store list", "exit") -Expected @(
-            "Nano OS 0.24.0",
+            "Nano OS 0.25.0",
             "Store       : formatted, generation 2, 1/8 named snapshots, 62 B stored",
             "Total: 1 of 8 slots used, 62 B; generation 2, primary+backup superblocks valid",
             "Total: 0 entries (0 dirs, 0 files, 0 unlinked-open), 0 bytes; heap 0 nodes, 0 B capacity",
@@ -528,7 +580,7 @@ try {
     $disk = New-TestDisk "corrupt-uefi"
     Invoke-Case -Name "Modern / UEFI + persistent store (boot 1: two named snapshots)" -Edition "modern" -Firmware "uefi" `
         -DiskPath $disk -Commands @("store format", "tmpfs write /persist phase24", "store save keep1", "tmpfs rm /persist", "tmpfs write /fresh safe", "store save keep2", "store list", "exit") -Expected @(
-            "Nano OS 0.24.0",
+            "Nano OS 0.25.0",
             "Firmware    : UEFI 64-bit",
             "Store formatted: 8 slots x 320 sectors, primary and backup superblocks written",
             "Snapshot 'keep1' saved: 62 bytes, CRC32 0x",
@@ -540,7 +592,7 @@ try {
     Flip-DiskByte -Path $disk -Offset (32 * 512 + 20)
     Invoke-Case -Name "Modern / UEFI + persistent store (boot 2: corrupt slot 0 payload rejected)" -Edition "modern" -Firmware "uefi" `
         -DiskPath $disk -Commands @("store list", "store verify keep1", "store verify keep2", "store load keep1", "tmpfs", "store delete keep1", "store list", "exit") -Expected @(
-            "Nano OS 0.24.0",
+            "Nano OS 0.25.0",
             "Store       : formatted, generation 3, 2/8 named snapshots, 119 B stored",
             "Store verify 'keep1' failed: integrity check failed (CRC32 or snapshot structure)",
             "Snapshot 'keep2' verified: slot 1, 57 bytes, CRC32 0x",
@@ -552,7 +604,7 @@ try {
     Clear-DiskSectors -Path $disk -Offset 0 -Count 512
     Invoke-Case -Name "Modern / UEFI + persistent store (boot 3: primary superblock recovered from backup)" -Edition "modern" -Firmware "uefi" `
         -DiskPath $disk -Commands @("store", "store verify keep2", "store list", "store delete keep2", "store list", "exit") -Expected @(
-            "Nano OS 0.24.0",
+            "Nano OS 0.25.0",
             "Store       : formatted, generation 4, 1/8 named snapshots, 57 B stored; recovered from backup superblock",
             "Counters    : 0 format, 0 save, 0 load, 0 verify, 0 delete, 0 corrupt, 0 I/O errors, 1 backup recoveries",
             "Snapshot 'keep2' verified: slot 1, 57 bytes, CRC32 0x",
@@ -572,11 +624,11 @@ try {
 
     Write-Host ""
     if ($script:failures -eq 0) {
-        Write-Host "=== All Phase 24 tests passed ==="
+        Write-Host "=== All Phase 25 tests passed ==="
         exit 0
     }
 
-    Write-Host "=== $($script:failures) Phase 24 test(s) failed ===" -ForegroundColor Red
+    Write-Host "=== $($script:failures) Phase 25 test(s) failed ===" -ForegroundColor Red
     exit 1
 }
 finally {
