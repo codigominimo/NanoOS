@@ -29,7 +29,7 @@ Los macromódulos del perfil se eligen en la línea de órdenes del kernel:
 | --- | --- | --- |
 | Manifiesto de módulo | `nmod 1` | `kernel/module/src/manifest.rs` |
 | ABI de módulos cargables | 1 (tablas `repr(C)`) | `kernel/module/src/abi.rs` |
-| Archivo de módulo | `NKO1` | `kernel/module/src/image.rs` |
+| Archivo de módulo | `NKO2`, firmado con Ed25519 | `kernel/module/src/image.rs` |
 | Disco instalado | MBR + ESP + datos; selección `NANOCFG1`; módulo en el sector 2600 de datos | `kernel/module/src/layout.rs` |
 | Capacidades | `interfaz@versión` (`block@1`, `input@1`) | manifiestos |
 | Módulos | `nombre>=x.y.z`, compatible dentro de la misma versión mayor | manifiestos |
@@ -64,7 +64,7 @@ parada comprobada (ATA por sondeo sin IRQ, almacén, tarea gráfica).
 | Parada cooperativa de la tarea gráfica | Evita matar una tarea que tenga el cerrojo de dibujo | Hasta un tick de espera |
 | `desktop` como primer macromódulo | Es el único con capacidades reales; `server` exige una pila de red que no existe | — |
 | Módulos cargables en anillo 0 | El dibujo comparte memoria y cerrojo con la consola | Sin aislamiento: un fallo del módulo detiene el sistema |
-| Formato plano `NKO1` | El kernel no interpreta ELF | Hace falta empaquetar en el anfitrión |
+| Formato plano `NKO2` | El kernel no interpreta ELF | Hace falta empaquetar en el anfitrión |
 | Controladores aún en el kernel | Solo el escritorio se ha separado | Quitarlos no ahorra RAM de código |
 
 ## Hoja de ruta
@@ -77,8 +77,9 @@ poll/epoll/select) tienen su informe en `docs/`.
 | 25 (hecha) | Detección PCI, manifiestos, resolución, macromódulo `desktop` | `scripts/test.ps1` |
 | 26 (hecha, solo UEFI) | Instalador mínimo: particiones, copiar Base+Core a disco, persistir la selección de módulos | Arrancar desde disco sin la ISO y conservar la selección |
 | 27 (hecha, solo x86-64) | Cargador de módulos con ABI versionada; escritorio fuera del kernel | El módulo se carga desde ISO y disco; uno dañado se rechaza |
-| Siguiente | Firma de módulos y paquetes locales | Un módulo alterado o sin firma válida se rechaza |
-| 28 | Actualización atómica y recuperación | Cortar la actualización y arrancar la versión anterior |
+| 28 (hecha) | Módulos firmados con Ed25519 | Un módulo alterado o sin firma válida se rechaza |
+| Siguiente | Paquetes locales | Instalar desde un paquete firmado un módulo ausente |
+| Después | Actualización atómica y recuperación | Cortar la actualización y arrancar la versión anterior |
 | 29 | AHCI y virtio (bloque y red) | Persistencia en q35 sin IDE |
 | 30 | Red (IPv4, UDP, TCP) y macromódulo `server` con HTTP fuera del kernel | Petición HTTP desde el host; TLS en una fase posterior |
 | 31 | Macromódulo `ai`: GGUF, tokenizador y un modelo diminuto en anillo 3 | Inferencia dentro de un presupuesto de memoria medido |

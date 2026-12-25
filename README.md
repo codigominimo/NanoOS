@@ -118,6 +118,10 @@ kernel**: está en `DESKTOP.NKO`, se carga al activarlo y se libera al quitarlo.
 Habla con el kernel mediante una ABI versionada (`kernel/module/src/abi.rs`). El
 resto de módulos siguen enlazados en el kernel.
 
+El kernel solo carga módulos con una firma Ed25519 válida. La primera
+compilación genera una clave de desarrollo en `keys/` (fuera de git); un kernel
+solo acepta los módulos firmados con la clave con la que se compiló.
+
 ## Requisitos
 
 - Windows 10/11 con PowerShell 5.1 o posterior (el anfitrión probado).
@@ -257,11 +261,11 @@ Compilación `release`:
 
 | Elemento | Bytes |
 |---|---:|
-| Kernel x86-64 | 405 528 |
+| Kernel x86-64 | 413 720 |
 | Kernel i686 | 379 528 |
-| Módulo del escritorio | 19 040 |
-| `NanoOS-Modern.iso` | 9 558 016 |
-| `NanoOS-Installer.iso` | 26 335 232 |
+| Módulo del escritorio | 19 104 |
+| `NanoOS-Modern.iso` | 9 566 208 |
+| `NanoOS-Installer.iso` | 26 343 424 |
 
 En memoria, el escritorio ocupa 40 KiB del módulo más 16 KiB de pila de su
 tarea; quitarlo los libera.
@@ -272,8 +276,7 @@ Lo que sigue son **planes**, no funciones existentes. El orden pone el
 almacenamiento y la firma antes de la red: sin ellos no se puede instalar "solo
 lo necesario" desde fuera de la imagen.
 
-1. **Módulos y paquetes firmados.** Autenticar lo que se carga y añadir paquetes
-   locales.
+1. **Paquetes locales firmados.** Instalar módulos que no vienen con la imagen.
 2. **Actualizaciones atómicas y recuperación.** Poder volver a la versión
    anterior si una actualización se interrumpe.
 3. **Más hardware.** AHCI y virtio para disco y red.
@@ -298,8 +301,9 @@ Trabajo pendiente en lo que ya existe:
 ## Limitaciones
 
 - Solo probado en QEMU (emulación TCG); sin hardware real, USB ni Secure Boot.
-- Los módulos se comprueban con una suma que detecta daños, pero **no los
-  autentica**: quien pueda escribir el disco puede ejecutar código en el kernel.
+- Los módulos van firmados, pero **el kernel y el cargador no se verifican**:
+  quien pueda reescribir la partición de arranque puede sustituirlos.
+- La clave de firma es de desarrollo, sin rotación ni revocación.
 - El módulo del escritorio corre en anillo 0, sin aislamiento.
 - No hay red.
 - El almacenamiento usa un único disco ATA; el almacén tiene 8 huecos de hasta

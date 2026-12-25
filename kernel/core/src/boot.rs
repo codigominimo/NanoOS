@@ -7,7 +7,7 @@ pub fn print_banner(edition: &str, architecture: &str) {
     println!("============================================================");
     println!("  Nano OS {}", VERSION);
     println!("  {} / {}", edition, architecture);
-    println!("  Phase 27 - loadable desktop module with a versioned ABI");
+    println!("  Phase 28 - signed loadable modules");
     println!("============================================================");
     println!();
 }

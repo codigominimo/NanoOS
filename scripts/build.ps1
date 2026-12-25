@@ -57,9 +57,29 @@ try {
     Invoke-Cargo (@("build", "-p", "nano-desktop", "--target", "x86_64-unknown-none") + $buildArgs)
     Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
 
+    Invoke-Cargo (@("build", "-p", "nano-image-builder") + $(if ($cargoProfileArg) { @($cargoProfileArg) } else { @() }))
+    $imageBuilder = Join-Path $Root "target\$targetProfileDir\nano-image-builder$exeSuffix"
+
+    # Development signing key, generated once and kept out of git.  Kernels
+    # embed the public half and load only modules signed with this seed.
+    $keyDir = Join-Path $Root "keys"
+    $seedFile = Join-Path $keyDir "module-dev.seed"
+    if (-not (Test-Path $seedFile)) {
+        New-Item -ItemType Directory -Force -Path $keyDir | Out-Null
+        $seed = New-Object byte[] 32
+        $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+        $random.GetBytes($seed)
+        $random.Dispose()
+        [IO.File]::WriteAllBytes($seedFile, $seed)
+        Write-Host "New module signing key: $seedFile"
+    }
+    $env:NANO_MODULE_KEY = Join-Path $keyDir "module-dev.pub"
+    & $imageBuilder public-key $seedFile $env:NANO_MODULE_KEY
+    if ($LASTEXITCODE -ne 0) { throw "cannot derive the module public key" }
+
     Invoke-Cargo (@("build", "-p", "nano-kernel-legacy", "--target", "i686-unknown-none") + $buildArgs)
     Invoke-Cargo (@("build", "-p", "nano-kernel-modern", "--target", "x86_64-unknown-none") + $buildArgs)
-    Invoke-Cargo (@("build", "-p", "nano-image-builder") + $(if ($cargoProfileArg) { @($cargoProfileArg) } else { @() }))
+    Remove-Item Env:NANO_MODULE_KEY
 
     $legacyKernel = Join-Path $Root "target\i686-unknown-none\$targetProfileDir\nano-kernel-legacy"
     $modernKernel = Join-Path $Root "target\x86_64-unknown-none\$targetProfileDir\nano-kernel-modern"
@@ -69,7 +89,6 @@ try {
     $modernUser = Join-Path $Root "target\x86_64-unknown-none\$targetProfileDir\nano-user"
     $modernHelper = Join-Path $Root "target\x86_64-unknown-none\$targetProfileDir\nano-helper"
     $modernCat = Join-Path $Root "target\x86_64-unknown-none\$targetProfileDir\nano-cat"
-    $imageBuilder = Join-Path $Root "target\$targetProfileDir\nano-image-builder$exeSuffix"
     $biosBoot = Join-Path $Root "boot\limine\limine-bios-cd.bin"
 
     foreach ($path in @($legacyKernel, $modernKernel, $legacyUser, $legacyHelper, $legacyCat, $modernUser, $modernHelper, $modernCat, $imageBuilder, $biosBoot)) {
@@ -90,7 +109,7 @@ try {
         (Join-Path $modernEfiRoot "EFI\BOOT") | Out-Null
 
     $desktopModule = Join-Path $buildRoot "modern\DESKTOP.NKO"
-    & $imageBuilder pack-module (Join-Path $Root "target\x86_64-unknown-none\$targetProfileDir\nano-desktop") $desktopModule
+    & $imageBuilder pack-module (Join-Path $Root "target\x86_64-unknown-none\$targetProfileDir\nano-desktop") $desktopModule $seedFile
     if ($LASTEXITCODE -ne 0) { throw "module packing failed" }
     Copy-Item $desktopModule (Join-Path $modernIsoRoot "DESKTOP.NKO")
     Copy-Item $desktopModule (Join-Path $modernEfiRoot "DESKTOP.NKO")

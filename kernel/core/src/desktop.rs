@@ -18,6 +18,10 @@ use nano_module::layout::{self, SECTOR};
 use crate::framebuffer::{self, DRAW_LOCK};
 use crate::{ata, heap, paging, println};
 
+/// First bytes of a module file.
+pub const MAGIC: &[u8; 4] = image::MAGIC;
+/// Modules must be signed with the key this kernel was built with.
+const KEY: &[u8; 32] = include_bytes!(concat!(env!("OUT_DIR"), "/module-key.pub"));
 /// Its own top-level slot, so every later address space inherits it.
 const BASE: u64 = 0xFFFF_C000_0000_0000;
 
@@ -292,7 +296,7 @@ pub fn load() -> Result<(), &'static str> {
         return Err("no framebuffer");
     }
     let (pages, entry) = with_file(|file| {
-        let module = image::parse(file).map_err(|error| error.message())?;
+        let module = image::parse(file, KEY).map_err(|error| error.message())?;
         Ok((place(&module)?, module.entry))
     })?;
     // `parse` checked that the entry is inside the executable pages, and the
